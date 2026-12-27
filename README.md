@@ -17,6 +17,14 @@ A native desktop app for chatting with AI models, studying documents and running
 2. On first launch (or in **Settings → Providers**), click **Sign in with ChatGPT** to connect your ChatGPT Plus or Pro plan directly — no API key required. Prefer an API key? Switch to **API Key**, pick a preset (OpenAI, Mistral, OpenRouter, Ollama) or set a custom **base URL** first, then enter your key. If you change provider origin, enter the key again.
 3. Pick a model and send a message. Tools are off by default; you don't need to trust a folder to chat.
 
+For local Ollama chat, start Ollama and run Utter with the following PowerShell commands in a fresh session without an API key. Replace the model tag with one from `ollama list`. On a fresh profile, Utter selects the local endpoint automatically. An explicit provider choice takes precedence.
+
+```powershell
+$env:API_BASE_URL = "http://127.0.0.1:11434/v1"
+$env:MODEL = "qwen3.5:9b"
+cargo run --locked
+```
+
 Prefer a file? Copy [`.env.example`](.env.example) to `%LOCALAPPDATA%\Utter-Harness\.env`, fill in `API_KEY`, then restart. See [provider configuration](docs/BACKEND.md#configuration) for ChatGPT OAuth, API-key overrides, custom endpoints, SubQ Savant and Abliterated.
 
 Windows, macOS and Linux are built and tested in [CI](.github/workflows/check.yml). See [build notes](docs/DEVELOPMENT.md) for prerequisites, troubleshooting and native desktop verification status.

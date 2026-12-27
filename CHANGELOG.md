@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Discover models and stream chat without an API key on local loopback servers such as Ollama.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added
