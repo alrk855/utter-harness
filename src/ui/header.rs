@@ -22,7 +22,17 @@ impl UtterApp {
             .filter(|c| !c.messages.is_empty())
             .map(|c| c.title.clone())
             .unwrap_or_default();
-        let model_badge = self.effective_model().to_owned();
+        let model_badge = if self.effective_provider_mode() == crate::models::ProviderMode::Local {
+            let model = self.effective_model();
+            let label = if model.is_empty() {
+                self.settings.local_runtime.label()
+            } else {
+                model
+            };
+            format!("{} · {label}", self.settings.language.local_mode())
+        } else {
+            self.effective_model().to_owned()
+        };
         let collapsed_p = 1.0 - self.sidebar_anim;
         let motion = self.settings.motion;
         let hp_expand = self.hover_p("hdr:expand", HOVER_ICON, cx);

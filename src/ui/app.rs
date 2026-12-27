@@ -3029,6 +3029,11 @@ impl UtterApp {
     }
 
     pub fn effective_model(&self) -> &str {
+        if self.effective_provider_mode() == crate::models::ProviderMode::Local
+            && self.models.is_empty()
+        {
+            return "";
+        }
         if self.settings.abliterated && self.env.abliterated_enabled(&self.settings) {
             return self.env.effective_abl_model(&self.settings);
         }
@@ -3230,6 +3235,7 @@ impl UtterApp {
         if self.effective_provider_mode() == mode && self.settings.provider_mode == Some(mode) {
             return;
         }
+        self.models.clear();
         self.settings.provider_mode = Some(mode);
         self.settings.model = if mode == crate::models::ProviderMode::Local {
             self.settings.abliterated = false;
@@ -3439,6 +3445,24 @@ impl UtterApp {
             self.settings.chatgpt_auth = auth;
             self.persist();
         }
+    }
+
+    pub(super) fn local_status(&self) -> Option<&'static str> {
+        use crate::local::Runtime;
+        let text = self.settings.language;
+        if self.effective_provider_mode() != crate::models::ProviderMode::Local {
+            return None;
+        }
+        if self.local_loading {
+            return Some(text.local_checking());
+        }
+        if self.local_offline {
+            return Some(match self.settings.local_runtime {
+                Runtime::Ollama => text.local_ollama_offline(),
+                Runtime::LlamaCpp => text.local_llama_offline(),
+            });
+        }
+        self.models.is_empty().then(|| text.local_empty())
     }
 
     pub fn refresh_models(&mut self, cx: &mut Context<Self>) {
@@ -4647,6 +4671,10 @@ impl UtterApp {
     }
 
     fn guard_submit(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(status) = self.local_status() {
+            self.show_toast(status, None, cx);
+            return false;
+        }
         if self.can_submit() {
             return true;
         }
