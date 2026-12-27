@@ -146,16 +146,7 @@ async fn wait_for_cancel(cancel: &AtomicBool) {
 }
 
 fn allows_keyless_chat(base_url: &str, protocol: ApiProtocol) -> bool {
-    if protocol != ApiProtocol::ChatCompletions {
-        return false;
-    }
-    let Ok(url) = reqwest::Url::parse(base_url) else {
-        return false;
-    };
-    matches!(url.scheme(), "http" | "https")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    protocol == ApiProtocol::ChatCompletions && crate::models::is_loopback_provider(base_url)
 }
 
 pub async fn fetch_models(

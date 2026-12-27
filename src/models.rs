@@ -668,6 +668,7 @@ impl Settings {
         if !self.api_key.trim().is_empty()
             || !self.api_base_url.trim().is_empty()
             || !env.api_key.trim().is_empty()
+            || is_loopback_provider(&env.api_base_url)
         {
             return ProviderMode::ApiKey;
         }
@@ -970,6 +971,16 @@ fn bound_key<'a>(
     } else {
         ""
     }
+}
+
+pub fn is_loopback_provider(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 fn config_path() -> Option<std::path::PathBuf> {

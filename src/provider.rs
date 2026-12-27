@@ -107,6 +107,25 @@ mod tests {
     use crate::models::provider_origin;
 
     #[test]
+    fn local_base_url_selects_chat_completions_without_a_key() {
+        let mut env = EnvConfig::load();
+        env.api_key.clear();
+        env.api_base_url = "http://localhost:11434/v1".into();
+        env.default_model = "qwen3.5:9b".into();
+        let mut settings = Settings::default();
+        let route = Route::resolve(&env, &settings, None);
+        assert_eq!(route.protocol, ApiProtocol::ChatCompletions);
+        assert_eq!(route.model, "qwen3.5:9b");
+        assert!(route.api_key.is_empty());
+
+        settings.provider_mode = Some(ProviderMode::ChatGpt);
+        assert_eq!(
+            settings.effective_provider_mode(&env),
+            ProviderMode::ChatGpt
+        );
+    }
+
+    #[test]
     fn provider_credentials_follow_origin_and_turn() {
         let mut env = EnvConfig::load();
         env.api_base_url = "https://primary.example/v1".into();
