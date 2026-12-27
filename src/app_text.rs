@@ -148,6 +148,7 @@ labels! {
     local_checking => "provider.local.checking", "Looking for local models…";
     local_ollama_offline => "provider.local.ollama_offline", "Start Ollama on port 11434, then refresh.";
     local_llama_offline => "provider.local.llama_offline", "Start llama-server on port 8080, then refresh.";
+    local_context_pending => "provider.local.context_pending", "Context available after loading";
     local_empty => "provider.local.empty", "No chat models found. Install or load a model, then refresh.";
     api_key_mode => "provider.mode.api_key", "API Key";
     provider_connection => "provider.connection", "Connection";

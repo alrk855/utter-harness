@@ -3465,6 +3465,34 @@ impl UtterApp {
         self.models.is_empty().then(|| text.local_empty())
     }
 
+    // Ollama reports the allocated window only after a cold model has loaded.
+    pub(super) fn refresh_local_context(&mut self, cx: &mut Context<Self>) {
+        if self.effective_provider_mode() != crate::models::ProviderMode::Local
+            || self.models.is_empty()
+        {
+            return;
+        }
+        let revision = self.model_refresh;
+        let runtime = self.settings.local_runtime;
+        let client = self.http.clone();
+        let mut models = self.models.clone();
+        let task = self.rt.spawn(async move {
+            runtime.update_context(&client, &mut models).await;
+            models
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(models) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.model_refresh == revision {
+                        this.models = models;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn refresh_models(&mut self, cx: &mut Context<Self>) {
         self.model_refresh = self.model_refresh.wrapping_add(1);
         let refresh = self.model_refresh;

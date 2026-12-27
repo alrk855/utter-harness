@@ -63,15 +63,19 @@ impl Runtime {
             }
         }
         if !models.is_empty() {
-            let path = match self {
-                Self::Ollama => "/api/ps",
-                Self::LlamaCpp => "/props",
-            };
-            if let Ok(status) = self.get(client, path).await {
-                self.apply_context(&mut models, &status);
-            }
+            self.update_context(client, &mut models).await;
         }
         Ok(models)
+    }
+
+    pub async fn update_context(self, client: &Client, models: &mut [ProviderModel]) {
+        let path = match self {
+            Self::Ollama => "/api/ps",
+            Self::LlamaCpp => "/props",
+        };
+        if let Ok(status) = self.get(client, path).await {
+            self.apply_context(models, &status);
+        }
     }
 
     fn apply_context(self, models: &mut [ProviderModel], status: &Value) {
@@ -107,6 +111,8 @@ mod tests {
             &json!({"models":[{"name":"qwen3.5:9b","context_length":64000}]}),
         );
         assert_eq!(models[0].context_window, None);
+        assert_eq!(models[1].context_window, Some(64000));
+        Runtime::Ollama.apply_context(&mut models, &json!({"models":[]}));
         assert_eq!(models[1].context_window, Some(64000));
         Runtime::LlamaCpp.apply_context(
             &mut models[..1],

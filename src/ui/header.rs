@@ -29,7 +29,15 @@ impl UtterApp {
             } else {
                 model
             };
-            format!("{} · {label}", self.settings.language.local_mode())
+            let runtime = self.settings.local_runtime.label();
+            match self.effective_context_window() {
+                Some(n) => format!(
+                    "{runtime} · {label} · {}",
+                    crate::usage::format_compact_tokens(n)
+                ),
+                None if model.is_empty() => self.settings.language.local_mode().to_owned(),
+                None => format!("{runtime} · {label}"),
+            }
         } else {
             self.effective_model().to_owned()
         };

@@ -5066,8 +5066,8 @@ impl UtterApp {
             let name = model.id.clone();
             let context = model
                 .context_window
-                .map(|n| format!("{} · {n}", text.context_window()))
-                .unwrap_or_default();
+                .map(|n| format!("{} · {n} {}", text.context_window(), text.tokens_unit()))
+                .unwrap_or_else(|| text.local_context_pending().to_string());
             list = list.child(
                 div()
                     .id(("local-model", index))
