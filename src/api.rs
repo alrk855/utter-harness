@@ -2389,6 +2389,32 @@ mod responses_api_tests {
     }
 
     #[tokio::test]
+    async fn local_model_discovery_preserves_auth_and_model_tags() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, headers, _) = read_request(&listener).await;
+            assert!(headers.starts_with("GET /v1/models "));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-key")
+            );
+            let body = r#"{"object":"list","data":[{"id":"qwen3.5:9b","object":"model","owned_by":"library"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let models =
+            fetch_models(&client, &base, "test-key", "", ApiProtocol::ChatCompletions).await;
+        assert_eq!(models[0].id, "qwen3.5:9b");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn responses_api_streams_reasoning_text_tool_calls_and_usage() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
