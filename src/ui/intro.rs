@@ -1397,6 +1397,7 @@ impl UtterApp {
 
     fn intro_visual_provider(&self, theme: UtterTheme, mode: MotionMode, t: f32) -> AnyElement {
         let host = match self.effective_provider_mode() {
+            ProviderMode::Local => self.settings.local_runtime.label().to_string(),
             ProviderMode::ChatGpt => "chatgpt.com".to_string(),
             ProviderMode::ApiKey => {
                 host_of(self.env.effective_api_base_url(&self.settings)).to_string()

@@ -2723,6 +2723,7 @@ impl UtterApp {
                 .account_label()
                 .map(str::to_string)
                 .unwrap_or_else(|| text.provider_not_configured().to_string()),
+            ProviderMode::Local => self.settings.local_runtime.label().to_string(),
             ProviderMode::ApiKey => {
                 if self.env.effective_api_key(&self.settings).trim().is_empty() {
                     text.provider_not_configured().to_string()

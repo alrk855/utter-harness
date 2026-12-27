@@ -634,6 +634,8 @@ pub struct UtterApp {
 
     // Runtime state
     pub models: Vec<ProviderModel>,
+    pub(super) local_loading: bool,
+    pub(super) local_offline: bool,
     model_refresh: u64,
     pub(super) chatgpt_sign_in_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(super) chatgpt_sign_in_url: Option<String>,
@@ -1522,6 +1524,8 @@ impl UtterApp {
             theme_anim: 1.0,
             theme_blend: None,
             models: Vec::new(),
+            local_loading: false,
+            local_offline: false,
             model_refresh: 0,
             chatgpt_sign_in_cancel: None,
             chatgpt_sign_in_url: None,
@@ -2970,6 +2974,7 @@ impl UtterApp {
     pub fn active_provider_summary(&self) -> String {
         let model = self.effective_model();
         let mode_label = match self.effective_provider_mode() {
+            crate::models::ProviderMode::Local => self.settings.local_runtime.label().to_string(),
             crate::models::ProviderMode::ChatGpt => {
                 if let Some(email) = self
                     .settings
@@ -3007,6 +3012,7 @@ impl UtterApp {
 
     pub fn effective_default_model(&self) -> &str {
         match self.effective_provider_mode() {
+            crate::models::ProviderMode::Local => self.models.first().map_or("", |m| m.id.as_str()),
             crate::models::ProviderMode::ChatGpt => crate::chatgpt_auth::DEFAULT_CHATGPT_MODEL,
             crate::models::ProviderMode::ApiKey => {
                 let env_def = self.env.default_model.trim();
@@ -3225,7 +3231,12 @@ impl UtterApp {
             return;
         }
         self.settings.provider_mode = Some(mode);
-        self.settings.model.clear();
+        self.settings.model = if mode == crate::models::ProviderMode::Local {
+            self.settings.abliterated = false;
+            self.settings.local_model.clone()
+        } else {
+            String::new()
+        };
         self.session_model_override = None;
         self.settings_ui
             .trigger_provider_body(Instant::now(), self.settings.motion);
@@ -3436,6 +3447,39 @@ impl UtterApp {
         let client = self.http.clone();
         let mode = self.effective_provider_mode();
         let (base_url, api_key, default_model, protocol, chatgpt_auth) = match mode {
+            crate::models::ProviderMode::Local => {
+                let runtime = self.settings.local_runtime;
+                self.local_loading = true;
+                self.local_offline = false;
+                self.models.clear();
+                let rt = self.rt.clone();
+                cx.spawn(async move |this, cx| {
+                    let (tx, rx) = flume::bounded(1);
+                    rt.spawn(async move {
+                        let _ = tx.send(runtime.discover(&client).await);
+                    });
+                    if let Ok(result) = rx.recv_async().await {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.model_refresh != refresh {
+                                return;
+                            }
+                            this.local_loading = false;
+                            this.local_offline = result.is_err();
+                            this.models = result.unwrap_or_default();
+                            if let Some(first) = this.models.first()
+                                && !this.models.iter().any(|m| m.id == this.settings.model)
+                            {
+                                this.settings.model = first.id.clone();
+                                this.settings.local_model = first.id.clone();
+                                this.persist();
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
             crate::models::ProviderMode::ChatGpt => (
                 crate::chatgpt_auth::CHATGPT_API_BASE_URL.to_string(),
                 self.settings.chatgpt_auth.access_token.trim().to_string(),
