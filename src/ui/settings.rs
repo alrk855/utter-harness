@@ -4424,13 +4424,14 @@ impl UtterApp {
         };
 
         let default_model = self.effective_default_model().to_string();
-        let mut model_choices: Vec<(String, String)> =
-            vec![(String::new(), text.server_default(&default_model))];
-        if self.effective_provider_mode() == ProviderMode::Local {
-            model_choices.clear();
-        }
+        let local = self.effective_provider_mode() == ProviderMode::Local;
+        let mut model_choices = if local {
+            Vec::new()
+        } else {
+            vec![(String::new(), text.server_default(&default_model))]
+        };
         for m in &self.models {
-            if self.effective_provider_mode() == ProviderMode::Local || m.id != default_model {
+            if local || m.id != default_model {
                 model_choices.push((m.id.clone(), m.id.clone()));
             }
         }
@@ -4979,7 +4980,9 @@ impl UtterApp {
                             .child(reasoning_control)
                             .into_any_element(),
                         temp_row.into_any_element(),
-                        abl_toggle_row.into_any_element(),
+                        div()
+                            .when(!local, |row| row.child(abl_toggle_row))
+                            .into_any_element(),
                     ],
                 ),
             ))

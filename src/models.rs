@@ -1211,7 +1211,8 @@ impl EnvConfig {
     }
 
     pub fn abliterated_enabled(&self, settings: &Settings) -> bool {
-        !self.effective_abl_key(settings).is_empty()
+        settings.effective_provider_mode(self) != ProviderMode::Local
+            && !self.effective_abl_key(settings).is_empty()
     }
 }
 

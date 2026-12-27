@@ -120,6 +120,8 @@ mod tests {
     fn local_route_keeps_remote_keys_and_model_overrides_out() {
         let mut env = EnvConfig::load();
         env.api_key = "remote-key".into();
+        env.abl_api_key = "override-key".into();
+        env.abl_api_base_url = "https://override.example/v1".into();
         let mut settings = Settings {
             provider_mode: Some(ProviderMode::Local),
             model: "qwen3.5:9b".into(),
@@ -130,7 +132,8 @@ mod tests {
             crate::local::Runtime::LlamaCpp,
         ] {
             settings.local_runtime = runtime;
-            let route = Route::resolve(&env, &settings, None);
+            let route = Route::resolve(&env, &settings, Some(true));
+            assert!(!route.abliterated);
             assert_eq!(route.base_url, runtime.base_url());
             assert_eq!(route.model, "qwen3.5:9b");
             assert!(route.api_key.is_empty());

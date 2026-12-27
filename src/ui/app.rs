@@ -3004,10 +3004,13 @@ impl UtterApp {
     }
 
     pub fn is_openai_provider(&self) -> bool {
-        self.effective_provider_mode() == crate::models::ProviderMode::ChatGpt
-            || crate::model_filter::is_openai_base_url(
+        match self.effective_provider_mode() {
+            crate::models::ProviderMode::ChatGpt => true,
+            crate::models::ProviderMode::Local => false,
+            crate::models::ProviderMode::ApiKey => crate::model_filter::is_openai_base_url(
                 self.env.effective_api_base_url(&self.settings),
-            )
+            ),
+        }
     }
 
     pub fn effective_default_model(&self) -> &str {
