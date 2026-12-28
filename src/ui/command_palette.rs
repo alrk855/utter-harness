@@ -656,6 +656,18 @@ impl UtterApp {
                 "icons/sun.svg",
             ),
             (
+                ThemeMode::Paper,
+                text.theme_paper(),
+                text.theme_paper_desc(),
+                "icons/sun.svg",
+            ),
+            (
+                ThemeMode::Stone,
+                text.theme_stone(),
+                text.theme_stone_desc(),
+                "icons/sun.svg",
+            ),
+            (
                 ThemeMode::Dark,
                 text.theme_dark(),
                 text.theme_dark_desc(),
@@ -671,6 +683,36 @@ impl UtterApp {
                 ThemeMode::Cursor,
                 text.theme_cursor(),
                 text.theme_cursor_desc(),
+                "icons/moon.svg",
+            ),
+            (
+                ThemeMode::Graphite,
+                text.theme_graphite(),
+                text.theme_graphite_desc(),
+                "icons/moon.svg",
+            ),
+            (
+                ThemeMode::Espresso,
+                text.theme_espresso(),
+                text.theme_espresso_desc(),
+                "icons/moon.svg",
+            ),
+            (
+                ThemeMode::Pine,
+                text.theme_pine(),
+                text.theme_pine_desc(),
+                "icons/moon.svg",
+            ),
+            (
+                ThemeMode::Arctic,
+                text.theme_arctic(),
+                text.theme_arctic_desc(),
+                "icons/moon.svg",
+            ),
+            (
+                ThemeMode::Obsidian,
+                text.theme_obsidian(),
+                text.theme_obsidian_desc(),
                 "icons/moon.svg",
             ),
             (
@@ -750,9 +792,16 @@ impl UtterApp {
                 let lang = self.settings.language;
                 let label = match mode {
                     ThemeMode::Light => lang.theme_light(),
+                    ThemeMode::Paper => lang.theme_paper(),
+                    ThemeMode::Stone => lang.theme_stone(),
                     ThemeMode::Dark => lang.theme_dark(),
                     ThemeMode::Midnight => lang.theme_midnight(),
                     ThemeMode::Cursor => lang.theme_cursor(),
+                    ThemeMode::Graphite => lang.theme_graphite(),
+                    ThemeMode::Espresso => lang.theme_espresso(),
+                    ThemeMode::Pine => lang.theme_pine(),
+                    ThemeMode::Arctic => lang.theme_arctic(),
+                    ThemeMode::Obsidian => lang.theme_obsidian(),
                     ThemeMode::Auto => lang.theme_auto(),
                 };
                 self.set_theme_mode(mode, cx);

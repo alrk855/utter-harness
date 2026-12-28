@@ -389,8 +389,13 @@ struct PredictionUsageSummaryRaw {
     usage: Option<Usage>,
 }
 
+#[derive(Deserialize)]
+struct GoalSummaryRaw {
+    status: crate::goal::Status,
+}
+
 /// Streaming metadata-only projection: skips message bodies, thinking,
-/// attachments, tool payloads, diffs, compaction summaries, and goals.
+/// attachments, tool payloads, diffs, compaction summaries, and goal evidence.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConversationSummaryRaw {
@@ -412,6 +417,11 @@ struct ConversationSummaryRaw {
     tags: Vec<String>,
     #[serde(default)]
     forked_from: Option<ForkOrigin>,
+    #[serde(
+        default,
+        deserialize_with = "crate::models::deserialize_display_metadata"
+    )]
+    goal: Option<GoalSummaryRaw>,
 }
 
 impl ConversationSummaryRaw {
@@ -461,6 +471,10 @@ impl ConversationSummaryRaw {
             tags: self.tags,
             forked_from: self.forked_from,
             unloaded_meta: Some(Arc::new(UnloadedConversationMeta {
+                // Running and verifying also restore paused after a restart.
+                paused_goal: self
+                    .goal
+                    .is_some_and(|g| g.status != crate::goal::Status::Complete),
                 reported_tokens,
                 activity_events,
             })),
