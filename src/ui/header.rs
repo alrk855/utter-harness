@@ -41,6 +41,27 @@ impl UtterApp {
         } else {
             self.effective_model().to_owned()
         };
+        let forked_origin = self
+            .active_chat()
+            .and_then(|c| c.forked_from.clone())
+            .map(|origin| {
+                let parent_exists = self.chats.iter().any(|c| c.id == origin.parent_chat_id);
+                let live_title = self
+                    .chats
+                    .iter()
+                    .find(|c| c.id == origin.parent_chat_id)
+                    .map(|c| c.title.clone())
+                    .unwrap_or(origin.parent_title);
+                (origin.parent_chat_id, live_title, parent_exists)
+            });
+        let child_branches = self
+            .active_id
+            .as_deref()
+            .map(|id| self.child_branches_of(id))
+            .unwrap_or_default();
+        let hp_fork_parent = self.hover_p("hdr:fork-parent", HOVER_CONTROL, cx);
+        let hp_fork_child = self.hover_p("hdr:fork-child", HOVER_CONTROL, cx);
+        let model_badge = self.effective_model().to_owned();
         let collapsed_p = 1.0 - self.sidebar_anim;
         let motion = self.settings.motion;
         let hp_expand = self.hover_p("hdr:expand", HOVER_ICON, cx);
@@ -165,16 +186,150 @@ impl UtterApp {
                         ),
                 )
             })
-            // Active chat title
+            // Active chat title + optional branch provenance / child branch pill
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(typography::BODY)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.fg)
-                    .child(active_title),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(typography::BODY)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg)
+                            .child(active_title),
+                    )
+                    .when_some(forked_origin, |el, (parent_id, parent_title, exists)| {
+                        let label = text.forked_from_parent(&parent_title);
+                        let tooltip = text.forked_from_tooltip(&parent_title);
+                        el.child(
+                            div()
+                                .id("hdr-fork-origin")
+                                .hint_text(tooltip, cx)
+                                .flex_shrink_0()
+                                .max_w(px(200.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(radius::SM)
+                                .border(px(theme.border_width()))
+                                .border_color(if exists {
+                                    hover_mix(theme.hairline(), theme.accent, hp_fork_parent)
+                                } else {
+                                    theme.hairline()
+                                })
+                                .bg(if exists {
+                                    hover_mix(theme.surface_2, theme.accent_soft, hp_fork_parent)
+                                } else {
+                                    theme.surface_2
+                                })
+                                .when(exists, |b| {
+                                    b.cursor_pointer()
+                                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                            this.set_hover("hdr:fork-parent", *hovered, cx);
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.select_chat(parent_id.clone(), cx);
+                                            }),
+                                        )
+                                })
+                                .child(
+                                    svg()
+                                        .path("icons/git-branch.svg")
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(if exists {
+                                            hover_mix(theme.muted, theme.accent_ink, hp_fork_parent)
+                                        } else {
+                                            theme.muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if exists {
+                                            hover_mix(theme.muted, theme.accent_ink, hp_fork_parent)
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .child(label),
+                                ),
+                        )
+                    })
+                    .when(!child_branches.is_empty(), |el| {
+                        let first_child_id = child_branches[0].0.clone();
+                        let tooltip = child_branches
+                            .iter()
+                            .map(|(_, t)| t.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let badge = text.branch_count_badge(child_branches.len());
+                        el.child(
+                            div()
+                                .id("hdr-fork-children")
+                                .hint_text(tooltip, cx)
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(radius::SM)
+                                .border(px(theme.border_width()))
+                                .border_color(hover_mix(
+                                    theme.hairline(),
+                                    theme.accent,
+                                    hp_fork_child,
+                                ))
+                                .bg(hover_mix(theme.surface_2, theme.accent_soft, hp_fork_child))
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    this.set_hover("hdr:fork-child", *hovered, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.select_chat(first_child_id.clone(), cx);
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .path("icons/git-branch.svg")
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(hover_mix(
+                                            theme.muted,
+                                            theme.accent_ink,
+                                            hp_fork_child,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(hover_mix(
+                                            theme.muted,
+                                            theme.accent_ink,
+                                            hp_fork_child,
+                                        ))
+                                        .child(badge),
+                                ),
+                        )
+                    }),
             )
             // Right controls: Export, Settings, Model Badge (Details)
             .child({

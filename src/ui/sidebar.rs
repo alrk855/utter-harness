@@ -1,19 +1,259 @@
 use crate::app_text::Language;
 use crate::assets::FONT_MONO;
-use crate::models::Conversation;
+use crate::models::{Conversation, SkillId};
 use crate::theme::{
-    UtterTheme, ease_glide, hover_mix, mix_shadows, radius, spacing, typography, with_alpha,
+    UtterTheme, ease_glide, ease_reveal, hover_mix, mix_shadows, radius, scale_shadows, spacing,
+    typography, with_alpha,
 };
-use crate::ui::animations::{HOVER_CARD, HOVER_CONTROL, HOVER_ICON, render_ruled_scrollbar};
+use crate::ui::animations::{
+    HOVER_CARD, HOVER_CONTROL, HOVER_ICON, MotionCue, render_ruled_scrollbar,
+};
 use crate::ui::app::UtterApp;
 use crate::ui::icons::Icon;
+use crate::ui::titlebar::TITLEBAR_HEIGHT;
 use crate::ui::tooltip::ControlHint;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Active sidebar organization filter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SidebarFilter {
+    #[default]
+    All,
+    Folder(String),
+    Tag(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SidebarSectionKind {
+    Pinned,
+    Folder(String),
+    Recent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SidebarRow {
+    Header {
+        kind: SidebarSectionKind,
+        count: usize,
+        collapsed: bool,
+    },
+    Chat(usize),
+}
+
+/// Open right-click context menu for a sidebar conversation row.
+#[derive(Debug, Clone)]
+pub struct SidebarChatMenu {
+    pub chat_id: String,
+    pub anchor: Point<Pixels>,
+    pub opened_at: Instant,
+}
+
+/// Compact organizer modal for creating a folder or editing a chat's tags.
+#[derive(Debug, Clone)]
+pub enum SidebarOrgPrompt {
+    NewFolder {
+        assign_chat_id: Option<String>,
+        opened_at: Instant,
+    },
+    EditTags {
+        chat_id: String,
+        opened_at: Instant,
+    },
+}
+
+impl SidebarOrgPrompt {
+    pub fn opened_at(&self) -> Instant {
+        match self {
+            Self::NewFolder { opened_at, .. } | Self::EditTags { opened_at, .. } => *opened_at,
+        }
+    }
+}
+
+/// Parses and normalizes comma-separated tags (strips leading `#`, trims
+/// whitespace, caps at 12 unique tags / 32 chars each, deduplicates
+/// case-insensitively).
+pub fn normalize_tags(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let cleaned = part.trim().trim_start_matches('#').trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let truncated: String = cleaned.chars().take(32).collect();
+        let key = truncated.to_lowercase();
+        if seen.insert(key) {
+            out.push(truncated);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Collects all distinct folder names across explicit user folders and
+/// conversations, preserving explicit folder ordering first.
+pub fn all_sidebar_folders(explicit: &[String], chats: &[Arc<Conversation>]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for f in explicit {
+        let trimmed = f.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    let mut extra: Vec<String> = Vec::new();
+    for c in chats {
+        if let Some(f) = c.folder.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && seen.insert(f.to_lowercase())
+        {
+            extra.push(f.to_owned());
+        }
+    }
+    extra.sort_by_key(|a| a.to_lowercase());
+    out.extend(extra);
+    out
+}
+
+/// Collects all distinct tags across conversations, sorted alphabetically.
+pub fn all_sidebar_tags(chats: &[Arc<Conversation>]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for c in chats {
+        for tag in &c.tags {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out.sort_by_key(|a| a.to_lowercase());
+    out
+}
+
+/// Builds the virtualized sidebar row list from matching chat indices, applying
+/// pinned grouping, collapsible folders, and active folder/tag filters.
+pub(super) fn build_sidebar_rows(
+    chats: &[Arc<Conversation>],
+    visible_indices: &[usize],
+    filter: &SidebarFilter,
+    collapsed_folders: &HashSet<String>,
+    explicit_folders: &[String],
+    is_searching: bool,
+) -> Vec<SidebarRow> {
+    let filtered: Vec<usize> = visible_indices
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let Some(c) = chats.get(i) else {
+                return false;
+            };
+            match filter {
+                SidebarFilter::All => true,
+                SidebarFilter::Folder(f) => c
+                    .folder
+                    .as_deref()
+                    .is_some_and(|cf| cf.eq_ignore_ascii_case(f)),
+                SidebarFilter::Tag(t) => c.tags.iter().any(|ct| ct.eq_ignore_ascii_case(t)),
+            }
+        })
+        .collect();
+
+    let mut pinned = Vec::new();
+    let mut unpinned = Vec::new();
+    for idx in filtered {
+        if chats[idx].pinned {
+            pinned.push(idx);
+        } else {
+            unpinned.push(idx);
+        }
+    }
+
+    let mut rows = Vec::with_capacity(pinned.len() + unpinned.len() + 8);
+    if !pinned.is_empty() {
+        rows.push(SidebarRow::Header {
+            kind: SidebarSectionKind::Pinned,
+            count: pinned.len(),
+            collapsed: false,
+        });
+        for idx in pinned {
+            rows.push(SidebarRow::Chat(idx));
+        }
+    }
+
+    let show_folder_groups = matches!(filter, SidebarFilter::All) && !is_searching;
+    if show_folder_groups {
+        let folders = all_sidebar_folders(explicit_folders, chats);
+        let mut assigned = vec![false; unpinned.len()];
+        for folder in folders {
+            let mut members = Vec::new();
+            for (slot, &chat_idx) in unpinned.iter().enumerate() {
+                if !assigned[slot]
+                    && chats[chat_idx]
+                        .folder
+                        .as_deref()
+                        .is_some_and(|cf| cf.eq_ignore_ascii_case(&folder))
+                {
+                    assigned[slot] = true;
+                    members.push(chat_idx);
+                }
+            }
+            let is_explicit = explicit_folders
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&folder));
+            if members.is_empty() && !is_explicit {
+                continue;
+            }
+            let collapsed = collapsed_folders.contains(&folder.to_lowercase());
+            rows.push(SidebarRow::Header {
+                kind: SidebarSectionKind::Folder(folder),
+                count: members.len(),
+                collapsed,
+            });
+            if !collapsed {
+                for idx in members {
+                    rows.push(SidebarRow::Chat(idx));
+                }
+            }
+        }
+        let loose: Vec<usize> = unpinned
+            .into_iter()
+            .enumerate()
+            .filter_map(|(slot, idx)| (!assigned[slot]).then_some(idx))
+            .collect();
+        if !loose.is_empty() {
+            if !rows.is_empty() {
+                rows.push(SidebarRow::Header {
+                    kind: SidebarSectionKind::Recent,
+                    count: loose.len(),
+                    collapsed: false,
+                });
+            }
+            for idx in loose {
+                rows.push(SidebarRow::Chat(idx));
+            }
+        }
+    } else if !unpinned.is_empty() {
+        if !rows.is_empty() {
+            rows.push(SidebarRow::Header {
+                kind: SidebarSectionKind::Recent,
+                count: unpinned.len(),
+                collapsed: false,
+            });
+        }
+        for idx in unpinned {
+            rows.push(SidebarRow::Chat(idx));
+        }
+    }
+
+    rows
+}
 
 impl UtterApp {
     pub fn render_sidebar(
@@ -32,15 +272,26 @@ impl UtterApp {
         let search_fp = ease_glide(self.sidebar_search_focus_anim);
         let has_query = !self.search_query.trim().is_empty();
         self.refresh_sidebar_search(cx);
+        self.rebuild_sidebar_display_rows();
         self.reveal_renaming_row(cx);
-        let row_count = self.sidebar_row_count();
-        // uniform_list sizes every row like the measured one; never measure the
-        // inline rename row.
-        let measure_row = usize::from(
-            row_count > 1
-                && self.renaming_chat_id.as_deref()
-                    == Some(self.chats[self.sidebar_chat_index(0)].id.as_str()),
-        );
+        let row_count = self.sidebar_search.display_rows.len();
+        // uniform_list sizes every row like the measured one; measure a normal
+        // chat row (never the inline rename row or a section header).
+        let measure_row = self
+            .sidebar_search
+            .display_rows
+            .iter()
+            .position(|r| match r {
+                SidebarRow::Chat(ci) => {
+                    self.renaming_chat_id.as_deref() != Some(self.chats[*ci].id.as_str())
+                }
+                SidebarRow::Header { .. } => false,
+            })
+            .unwrap_or(0);
+        let all_folders = all_sidebar_folders(&self.sidebar_folders, &self.chats);
+        let all_tags = all_sidebar_tags(&self.chats);
+        let show_org_chips = !all_folders.is_empty() || !all_tags.is_empty();
+        let has_active_filter = !matches!(self.sidebar_filter, SidebarFilter::All);
         let chat_scroll_handle = self.sidebar_search.base_handle();
         let chat_scroll_y: f32 = chat_scroll_handle.offset().y.into();
         let chat_max_scroll_y: f32 = f32::from(chat_scroll_handle.max_offset().y).max(0.0);
@@ -258,10 +509,12 @@ impl UtterApp {
                                     )
                             }),
                     )
-                    // Smooth animated Search Drawer
+                    // Smooth animated Search Drawer (includes optional /book body search toggle)
                     .when(self.search_anim > 0.01, |el| {
                         let has_q = !self.search_query.is_empty();
                         let hp_clear = self.hover_p("sb:search-clear", HOVER_ICON, cx);
+                        let hp_books = self.hover_p("sb:search-books", HOVER_ICON, cx);
+                        let book_on = self.search_book_bodies;
                         let search_view = self.search_input.update(cx, |ti, cx| {
                             ti.render_styled(theme, window, cx, px(28.0), typography::SM, caret)
                                 .into_any_element()
@@ -335,7 +588,72 @@ impl UtterApp {
                                                         hp_clear,
                                                     )),
                                             )
-                                        }),
+                                        })
+                                        .child(
+                                            div()
+                                                .id("sidebar-search-books-toggle")
+                                                .hint(
+                                                    if book_on {
+                                                        text.sidebar_search_books_on()
+                                                    } else {
+                                                        text.sidebar_search_books_off()
+                                                    },
+                                                    cx,
+                                                )
+                                                .cursor_pointer()
+                                                .flex()
+                                                .size(px(22.0))
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(radius::SM)
+                                                .border(px(1.0))
+                                                .border_color(if book_on {
+                                                    theme.accent
+                                                } else {
+                                                    hover_mix(
+                                                        gpui::rgba(0x00000000),
+                                                        theme.hairline(),
+                                                        hp_books,
+                                                    )
+                                                })
+                                                .bg(if book_on {
+                                                    theme.accent_soft
+                                                } else {
+                                                    hover_mix(
+                                                        gpui::rgba(0x00000000),
+                                                        theme.surface_2,
+                                                        hp_books,
+                                                    )
+                                                })
+                                                .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                    this.set_hover("sb:search-books", *h, cx);
+                                                }))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.search_book_bodies =
+                                                            !this.search_book_bodies;
+                                                        this.persist();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(
+                                                    svg()
+                                                        .path("icons/book.svg")
+                                                        .size(px(12.5))
+                                                        .text_color(if book_on {
+                                                            theme.accent_ink
+                                                        } else {
+                                                            hover_mix(
+                                                                theme.muted,
+                                                                theme.fg,
+                                                                hp_books,
+                                                            )
+                                                        }),
+                                                ),
+                                        ),
                                 ),
                         )
                     })
@@ -414,27 +732,270 @@ impl UtterApp {
                                 ),
                         )
                     })
-                    // Conversation list: virtualized, only visible rows are built.
+                    // Conversation list: virtualized, with pinned chats, folders, and tag filters.
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_h_0()
-                            .mt_5()
-                            .when(!self.chats.is_empty(), |el| {
+                            .mt_4()
+                            .when(!self.chats.is_empty() || show_org_chips, |el| {
+                                let hp_new_folder = self.hover_p("sb:new-folder", HOVER_ICON, cx);
+                                let has_org_sections =
+                                    show_org_chips || self.chats.iter().any(|c| c.pinned);
+                                let top_label: SharedString = if has_org_sections {
+                                    if text == Language::English {
+                                        text.sidebar_section_chats().to_uppercase().into()
+                                    } else {
+                                        text.sidebar_section_chats().into()
+                                    }
+                                } else {
+                                    recent
+                                };
+                                let header_label: SharedString = match &self.sidebar_filter {
+                                    SidebarFilter::All => top_label,
+                                    SidebarFilter::Folder(f) => f.clone().into(),
+                                    SidebarFilter::Tag(t) => format!("#{t}").into(),
+                                };
                                 el.child(
-                                    div().px_3().child(
-                                        div()
-                                            .px_2p5()
-                                            .pb_2()
-                                            .font_family(FONT_MONO)
-                                            .text_size(typography::CAPTION)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.muted)
-                                            .child(recent),
-                                    ),
+                                    div()
+                                        .px_3()
+                                        .pb_1p5()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .truncate()
+                                                .font_family(FONT_MONO)
+                                                .text_size(typography::CAPTION)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if has_active_filter {
+                                                    theme.accent_ink
+                                                } else {
+                                                    theme.muted
+                                                })
+                                                .child(header_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sidebar-new-folder-btn")
+                                                .hint(text.sidebar_new_folder(), cx)
+                                                .cursor_pointer()
+                                                .flex()
+                                                .size(px(22.0))
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(radius::SM)
+                                                .bg(hover_mix(
+                                                    gpui::rgba(0x00000000),
+                                                    theme.surface_2,
+                                                    hp_new_folder,
+                                                ))
+                                                .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                    this.set_hover("sb:new-folder", *h, cx);
+                                                }))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_sidebar_org_prompt(
+                                                            SidebarOrgPrompt::NewFolder {
+                                                                assign_chat_id: None,
+                                                                opened_at: Instant::now(),
+                                                            },
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(
+                                                    svg()
+                                                        .path("icons/folder-plus.svg")
+                                                        .size(px(13.0))
+                                                        .text_color(hover_mix(
+                                                            theme.muted,
+                                                            theme.fg,
+                                                            hp_new_folder,
+                                                        )),
+                                                ),
+                                        ),
                                 )
+                            })
+                            .when(show_org_chips, |el| {
+                                let all_active = matches!(self.sidebar_filter, SidebarFilter::All);
+                                let hp_all = self.hover_p("sb:flt:all", HOVER_CONTROL, cx);
+                                let mut chips =
+                                    div().px_3().pb_2().flex().flex_wrap().gap_1().child(
+                                        div()
+                                            .id("sb-filter-all")
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded(radius::SM)
+                                            .border(px(1.0))
+                                            .border_color(if all_active {
+                                                theme.accent
+                                            } else {
+                                                theme.hairline()
+                                            })
+                                            .bg(if all_active {
+                                                theme.accent_soft
+                                            } else {
+                                                hover_mix(theme.surface, theme.surface_2, hp_all)
+                                            })
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if all_active {
+                                                theme.accent_ink
+                                            } else {
+                                                theme.muted
+                                            })
+                                            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                this.set_hover("sb:flt:all", *h, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.sidebar_filter = SidebarFilter::All;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(text.sidebar_all_chats()),
+                                    );
+                                for folder in &all_folders {
+                                    let active = matches!(
+                                        &self.sidebar_filter,
+                                        SidebarFilter::Folder(f) if f.eq_ignore_ascii_case(folder)
+                                    );
+                                    let key = format!("sb:flt:f:{folder}");
+                                    let hp = self.hover_p(&key, HOVER_CONTROL, cx);
+                                    let f_click = folder.clone();
+                                    let chip_id = SharedString::from(format!("sb-flt-f-{folder}"));
+                                    chips = chips.child(
+                                        div()
+                                            .id(chip_id)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .max_w(px(110.0))
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded(radius::SM)
+                                            .border(px(1.0))
+                                            .border_color(if active {
+                                                theme.accent
+                                            } else {
+                                                theme.hairline()
+                                            })
+                                            .bg(if active {
+                                                theme.accent_soft
+                                            } else {
+                                                hover_mix(theme.surface, theme.surface_2, hp)
+                                            })
+                                            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                                this.set_hover(&key, *h, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.sidebar_filter = if active {
+                                                        SidebarFilter::All
+                                                    } else {
+                                                        SidebarFilter::Folder(f_click.clone())
+                                                    };
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path("icons/folder.svg")
+                                                    .size(px(10.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(if active {
+                                                        theme.accent_ink
+                                                    } else {
+                                                        theme.muted
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if active {
+                                                        theme.accent_ink
+                                                    } else {
+                                                        theme.muted
+                                                    })
+                                                    .child(folder.clone()),
+                                            ),
+                                    );
+                                }
+                                for tag in &all_tags {
+                                    let active = matches!(
+                                        &self.sidebar_filter,
+                                        SidebarFilter::Tag(t) if t.eq_ignore_ascii_case(tag)
+                                    );
+                                    let key = format!("sb:flt:t:{tag}");
+                                    let hp = self.hover_p(&key, HOVER_CONTROL, cx);
+                                    let t_click = tag.clone();
+                                    let chip_id = SharedString::from(format!("sb-flt-t-{tag}"));
+                                    chips = chips.child(
+                                        div()
+                                            .id(chip_id)
+                                            .cursor_pointer()
+                                            .max_w(px(100.0))
+                                            .truncate()
+                                            .px_1p5()
+                                            .py(px(2.5))
+                                            .rounded(radius::SM)
+                                            .border(px(1.0))
+                                            .border_color(if active {
+                                                theme.accent
+                                            } else {
+                                                theme.hairline()
+                                            })
+                                            .bg(if active {
+                                                theme.accent_soft
+                                            } else {
+                                                hover_mix(theme.surface, theme.surface_2, hp)
+                                            })
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if active {
+                                                theme.accent_ink
+                                            } else {
+                                                theme.muted
+                                            })
+                                            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                                this.set_hover(&key, *h, cx);
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.sidebar_filter = if active {
+                                                        SidebarFilter::All
+                                                    } else {
+                                                        SidebarFilter::Tag(t_click.clone())
+                                                    };
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(format!("#{tag}")),
+                                    );
+                                }
+                                el.child(chips)
                             })
                             .when(row_count == 0, |el| {
                                 el.child(
@@ -447,6 +1008,8 @@ impl UtterApp {
                                             .text_color(theme.muted)
                                             .child(if has_query {
                                                 text.no_matching_conversations()
+                                            } else if has_active_filter {
+                                                text.sidebar_empty_filter()
                                             } else {
                                                 text.no_conversations()
                                             }),
@@ -734,7 +1297,7 @@ impl UtterApp {
             )
     }
 
-    /// One virtualized conversation row (`row` indexes the visible rows).
+    /// One virtualized sidebar row (either a section/folder header or a conversation).
     fn render_chat_row(
         &mut self,
         row: usize,
@@ -743,230 +1306,1315 @@ impl UtterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let chat = &self.chats[self.sidebar_chat_index(row)];
-        let id = chat.id.clone();
-        let title = chat.title.clone();
-        let is_active = self.active_id.as_deref() == Some(id.as_str());
-        // Fixed-height slot: the trailing pad replaces the old `gap_1` between rows.
+        let Some(entry) = self.sidebar_search.display_rows.get(row).cloned() else {
+            return Empty.into_any_element();
+        };
         let slot = div().flex().flex_col().size_full().pb_1();
-        if self.renaming_chat_id.as_deref() == Some(id.as_str()) {
-            let rename_view = self.rename_input.update(cx, |ti, cx| {
-                ti.render_styled(theme, window, cx, px(32.0), typography::MD, caret)
-                    .into_any_element()
-            });
-            return slot
-                .child(
+        match entry {
+            SidebarRow::Header {
+                kind,
+                count,
+                collapsed,
+            } => {
+                let text = self.settings.language;
+                match kind {
+                    SidebarSectionKind::Pinned => {
+                        let label = if text == Language::English {
+                            text.sidebar_section_pinned().to_uppercase()
+                        } else {
+                            text.sidebar_section_pinned().to_owned()
+                        };
+                        slot.justify_end()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2p5()
+                                    .pb_1()
+                                    .child(
+                                        svg()
+                                            .path("icons/pin.svg")
+                                            .size(px(10.5))
+                                            .text_color(theme.accent_ink),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.muted)
+                                            .child(format!("{label} · {count}")),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    SidebarSectionKind::Recent => {
+                        let label = if text == Language::English {
+                            text.recent().to_uppercase()
+                        } else {
+                            text.recent().to_owned()
+                        };
+                        slot.justify_end()
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .pb_1()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.muted)
+                                    .child(label),
+                            )
+                            .into_any_element()
+                    }
+                    SidebarSectionKind::Folder(folder_name) => {
+                        let key = format!("sb:fldr:{folder_name}");
+                        let del_key = format!("sb:fldr-del:{folder_name}");
+                        let hp = self.hover_p(&key, HOVER_CONTROL, cx);
+                        let del_hp = self.hover_p(&del_key, HOVER_ICON, cx);
+                        let f_toggle = folder_name.clone();
+                        let f_del = folder_name.clone();
+                        let row_id = SharedString::from(format!("sb-folder-hdr-{folder_name}"));
+                        let del_id = SharedString::from(format!("sb-folder-del-{folder_name}"));
+                        slot.justify_end()
+                            .child(
+                                div()
+                                    .id(row_id)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(radius::SM)
+                                    .bg(hover_mix(gpui::rgba(0x00000000), theme.surface_2, hp))
+                                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                        this.set_hover(&key, *h, cx);
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let lower = f_toggle.to_lowercase();
+                                            if !this.collapsed_folders.remove(&lower) {
+                                                this.collapsed_folders.insert(lower);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                svg()
+                                                    .path(if collapsed {
+                                                        "icons/chevron-right.svg"
+                                                    } else {
+                                                        "icons/chevron-down.svg"
+                                                    })
+                                                    .size(px(11.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(theme.muted),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path("icons/folder.svg")
+                                                    .size(px(12.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(hover_mix(
+                                                        theme.muted,
+                                                        theme.accent_ink,
+                                                        hp,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(hover_mix(
+                                                        theme.muted,
+                                                        theme.fg,
+                                                        hp,
+                                                    ))
+                                                    .child(folder_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(FONT_MONO)
+                                                    .text_size(px(10.0))
+                                                    .text_color(with_alpha(theme.muted, 0.78))
+                                                    .child(count.to_string()),
+                                            ),
+                                    )
+                                    .when(hp > 0.05, |el| {
+                                        el.child(
+                                            div()
+                                                .id(del_id)
+                                                .hint(text.sidebar_delete_folder(), cx)
+                                                .cursor_pointer()
+                                                .flex()
+                                                .size(px(20.0))
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(radius::XS)
+                                                .bg(hover_mix(
+                                                    gpui::rgba(0x00000000),
+                                                    theme.accent_soft,
+                                                    del_hp,
+                                                ))
+                                                .on_hover(cx.listener(
+                                                    move |this, h: &bool, _, cx| {
+                                                        this.set_hover(&del_key, *h, cx);
+                                                    },
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.delete_sidebar_folder(&f_del, cx);
+                                                    }),
+                                                )
+                                                .child(
+                                                    svg()
+                                                        .path("icons/close.svg")
+                                                        .size(px(10.0))
+                                                        .text_color(hover_mix(
+                                                            theme.muted,
+                                                            theme.accent_ink,
+                                                            del_hp,
+                                                        )),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .into_any_element()
+                    }
+                }
+            }
+            SidebarRow::Chat(chat_idx) => {
+                let Some(chat) = self.chats.get(chat_idx) else {
+                    return Empty.into_any_element();
+                };
+                let id = chat.id.clone();
+                let title = chat.title.clone();
+                let is_pinned = chat.pinned;
+                let is_forked = chat.forked_from.is_some();
+                let first_tag = chat.tags.first().cloned();
+                let extra_tags = chat.tags.len().saturating_sub(1);
+                let is_active = self.active_id.as_deref() == Some(id.as_str());
+                if self.renaming_chat_id.as_deref() == Some(id.as_str()) {
+                    let rename_view = self.rename_input.update(cx, |ti, cx| {
+                        ti.render_styled(theme, window, cx, px(32.0), px(12.5), caret)
+                            .into_any_element()
+                    });
+                    return slot
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("chat-row-rename-{id}")))
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .flex_1()
+                                .rounded(radius::SM)
+                                .when(theme.contrast, |el| {
+                                    el.border(px(1.5)).border_color(theme.accent)
+                                })
+                                .bg(theme.surface)
+                                .child(rename_view),
+                        )
+                        .into_any_element();
+                }
+                let id_select = id.clone();
+                let id_menu = id.clone();
+                let id_pin = id.clone();
+                let id_rename = id.clone();
+                let title_rename = title.clone();
+                let id_delete = id.clone();
+                let row_hover_key = format!("sb:chat:{}", id);
+                let row_hp = self.hover_p(&row_hover_key, HOVER_CARD, cx);
+                let pin_hover_key = format!("sb:pin:{}", id);
+                let pin_hp = self.hover_p(&pin_hover_key, HOVER_ICON, cx);
+                let rename_hover_key = format!("sb:rename:{}", id);
+                let rename_hp = self.hover_p(&rename_hover_key, HOVER_ICON, cx);
+                let del_hover_key = format!("sb:del:{}", id);
+                let del_hp = self.hover_p(&del_hover_key, HOVER_ICON, cx);
+                let row_id = SharedString::from(format!("chat-row-{id}"));
+                let pin_id = SharedString::from(format!("chat-pin-{id}"));
+                let rename_id = SharedString::from(format!("chat-rename-{id}"));
+                let del_id = SharedString::from(format!("chat-del-{id}"));
+                let show_actions = is_active || row_hp > 0.05;
+                let lang = self.settings.language;
+                slot.child(
                     div()
-                        .id(SharedString::from(format!("chat-row-rename-{id}")))
+                        .id(row_id)
+                        .relative()
+                        .cursor_pointer()
                         .flex()
-                        .flex_col()
-                        .justify_center()
-                        .flex_1()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
                         .rounded(radius::SM)
-                        .when(theme.contrast, |el| {
-                            el.border(px(1.5)).border_color(theme.accent)
+                        .border(px(theme.border_width()))
+                        .border_color(if is_active {
+                            theme.border_strong()
+                        } else {
+                            hover_mix(gpui::rgba(0x00000000), theme.hairline(), row_hp)
                         })
-                        .bg(theme.surface)
-                        .child(rename_view),
+                        .bg(hover_mix(
+                            if is_active {
+                                theme.surface
+                            } else {
+                                gpui::rgba(0x00000000)
+                            },
+                            theme.surface,
+                            row_hp,
+                        ))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            this.set_hover(&row_hover_key, *hovered, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.sidebar_chat_menu = None;
+                                this.select_chat(id_select.clone(), cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if this.has_blocking_modal() {
+                                    return;
+                                }
+                                this.tab_context_menu = None;
+                                this.details_open = false;
+                                this.close_slash_palette();
+                                this.sidebar_chat_menu = Some(SidebarChatMenu {
+                                    chat_id: id_menu.clone(),
+                                    anchor: ev.position,
+                                    opened_at: Instant::now(),
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        // The active marker paints inside the fixed-height virtual row.
+                        .when(is_active, |el| {
+                            let (opacity, rest) = self.chrome_selection_reveal();
+                            let inset = 6.0 + self.settings.motion.travel(3.0, 0.0) * rest;
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(px(4.0))
+                                    .top(px(inset))
+                                    .bottom(px(inset))
+                                    .w(px(3.0))
+                                    .rounded_full()
+                                    .bg(with_alpha(theme.accent, 0.62 + 0.38 * opacity)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(9.0))
+                                .pl(px(11.0))
+                                .py(px(8.0))
+                                .child(if is_forked {
+                                    svg()
+                                        .path("icons/git-branch.svg")
+                                        .size(px(15.0))
+                                        .flex_shrink_0()
+                                        .text_color(if is_active {
+                                            theme.accent_ink
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .into_any_element()
+                                } else {
+                                    Icon::Chat.render(
+                                        px(16.0),
+                                        if is_active {
+                                            theme.accent_ink
+                                        } else {
+                                            theme.muted
+                                        },
+                                        row_hp,
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(if is_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if is_active { theme.fg } else { theme.muted })
+                                        .child(title),
+                                )
+                                .when(!show_actions, |el| {
+                                    el.when_some(first_tag, |b, tag| {
+                                        let label = if extra_tags > 0 {
+                                            format!("#{tag} +{extra_tags}")
+                                        } else {
+                                            format!("#{tag}")
+                                        };
+                                        b.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .max_w(px(74.0))
+                                                .truncate()
+                                                .mr_1p5()
+                                                .px_1p5()
+                                                .py(px(1.5))
+                                                .rounded(radius::XS)
+                                                .bg(theme.surface_2)
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .text_color(theme.muted)
+                                                .child(label),
+                                        )
+                                    })
+                                }),
+                        )
+                        .when(show_actions, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .pr_1()
+                                    .flex_shrink_0()
+                                    .opacity(if is_active {
+                                        0.85 + 0.15 * row_hp
+                                    } else {
+                                        row_hp
+                                    })
+                                    .child(
+                                        div()
+                                            .id(pin_id)
+                                            .hint(
+                                                if is_pinned {
+                                                    lang.sidebar_unpin_chat()
+                                                } else {
+                                                    lang.sidebar_pin_chat()
+                                                },
+                                                cx,
+                                            )
+                                            .cursor_pointer()
+                                            .flex()
+                                            .size(px(24.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(radius::SM)
+                                            .bg(hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.surface_2,
+                                                pin_hp,
+                                            ))
+                                            .on_hover(cx.listener(
+                                                move |this, hovered: &bool, _, cx| {
+                                                    this.set_hover(&pin_hover_key, *hovered, cx);
+                                                },
+                                            ))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_pin_chat(&id_pin, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path(if is_pinned {
+                                                        "icons/pin-off.svg"
+                                                    } else {
+                                                        "icons/pin.svg"
+                                                    })
+                                                    .size(px(12.5))
+                                                    .text_color(if is_pinned {
+                                                        hover_mix(
+                                                            theme.accent_ink,
+                                                            theme.fg,
+                                                            pin_hp,
+                                                        )
+                                                    } else {
+                                                        hover_mix(theme.muted, theme.fg, pin_hp)
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(rename_id)
+                                            .hint(lang.rename_chat(), cx)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .size(px(24.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(radius::SM)
+                                            .when(theme.contrast, |el| {
+                                                el.border(px(1.5)).border_color(hover_mix(
+                                                    gpui::rgba(0x00000000),
+                                                    theme.line,
+                                                    rename_hp,
+                                                ))
+                                            })
+                                            .bg(hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.surface_2,
+                                                rename_hp,
+                                            ))
+                                            .on_hover(cx.listener(
+                                                move |this, hovered: &bool, _, cx| {
+                                                    this.set_hover(&rename_hover_key, *hovered, cx);
+                                                },
+                                            ))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    if this.start_rename(
+                                                        id_rename.clone(),
+                                                        title_rename.clone(),
+                                                        cx,
+                                                    ) {
+                                                        let fh = this
+                                                            .rename_input
+                                                            .read(cx)
+                                                            .focus_handle
+                                                            .clone();
+                                                        fh.focus(window, cx);
+                                                    }
+                                                }),
+                                            )
+                                            .child(Icon::Rename.render(
+                                                px(13.0),
+                                                hover_mix(theme.muted, theme.fg, rename_hp),
+                                                rename_hp,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(del_id)
+                                            .hint(lang.delete_chat(), cx)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .size(px(24.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(radius::SM)
+                                            .when(theme.contrast, |el| {
+                                                el.border(px(1.5)).border_color(hover_mix(
+                                                    gpui::rgba(0x00000000),
+                                                    theme.accent,
+                                                    del_hp,
+                                                ))
+                                            })
+                                            .bg(hover_mix(
+                                                gpui::rgba(0x00000000),
+                                                theme.accent_soft,
+                                                del_hp,
+                                            ))
+                                            .on_hover(cx.listener(
+                                                move |this, hovered: &bool, _, cx| {
+                                                    this.set_hover(&del_hover_key, *hovered, cx);
+                                                },
+                                            ))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.delete_chat(&id_delete, cx);
+                                                }),
+                                            )
+                                            .child(Icon::Trash.render(
+                                                px(13.0),
+                                                hover_mix(theme.muted, theme.accent_ink, del_hp),
+                                                del_hp,
+                                            )),
+                                    ),
+                            )
+                        }),
                 )
-                .into_any_element();
+                .into_any_element()
+            }
         }
-        let id_select = id.clone();
-        let id_rename = id.clone();
-        let title_rename = title.clone();
-        let id_delete = id.clone();
-        slot.child({
-            let row_hover_key = format!("sb:chat:{}", id);
-            let row_hp = self.hover_p(&row_hover_key, HOVER_CARD, cx);
-            let rename_hover_key = format!("sb:rename:{}", id);
-            let rename_hp = self.hover_p(&rename_hover_key, HOVER_ICON, cx);
-            let del_hover_key = format!("sb:del:{}", id);
-            let del_hp = self.hover_p(&del_hover_key, HOVER_ICON, cx);
-            let row_id = SharedString::from(format!("chat-row-{id}"));
-            let rename_id = SharedString::from(format!("chat-rename-{id}"));
-            let del_id = SharedString::from(format!("chat-del-{id}"));
+    }
+
+    /// Creates a new sidebar folder (deduplicated) and optionally assigns `assign_chat_id`.
+    pub fn create_sidebar_folder(
+        &mut self,
+        raw_name: &str,
+        assign_chat_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let name: String = raw_name.trim().chars().take(40).collect();
+        if name.is_empty() {
+            return;
+        }
+        let canonical = if let Some(existing) = self
+            .sidebar_folders
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(&name))
+        {
+            existing.clone()
+        } else {
+            self.sidebar_folders.push(name.clone());
+            name
+        };
+        if let Some(cid) = assign_chat_id
+            && let Some(c) = self.chat_mut(cid)
+        {
+            c.folder = Some(canonical.clone());
+        }
+        self.collapsed_folders.remove(&canonical.to_lowercase());
+        self.persist();
+        let msg = self.settings.language.toast_folder_created(&canonical);
+        self.show_toast(msg, None, cx);
+        cx.notify();
+    }
+
+    /// Removes a sidebar folder and returns its chats to Recent without deleting them.
+    pub fn delete_sidebar_folder(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.sidebar_folders
+            .retain(|f| !f.eq_ignore_ascii_case(name));
+        let affected: Vec<String> = self
+            .chats
+            .iter()
+            .filter(|c| {
+                c.folder
+                    .as_deref()
+                    .is_some_and(|cf| cf.eq_ignore_ascii_case(name))
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        for cid in affected {
+            if let Some(c) = self.chat_mut(&cid) {
+                c.folder = None;
+            }
+        }
+        if matches!(&self.sidebar_filter, SidebarFilter::Folder(f) if f.eq_ignore_ascii_case(name))
+        {
+            self.sidebar_filter = SidebarFilter::All;
+        }
+        self.collapsed_folders.remove(&name.to_lowercase());
+        self.persist();
+        let msg = self.settings.language.toast_folder_deleted(name);
+        self.show_toast(msg, None, cx);
+        cx.notify();
+    }
+
+    pub fn set_chat_folder(
+        &mut self,
+        chat_id: &str,
+        folder: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(c) = self.chat_mut(chat_id) {
+            c.folder = folder;
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    pub fn set_chat_tags(&mut self, chat_id: &str, tags: Vec<String>, cx: &mut Context<Self>) {
+        if let Some(c) = self.chat_mut(chat_id) {
+            c.tags = tags;
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    pub fn open_sidebar_org_prompt(&mut self, prompt: SidebarOrgPrompt, cx: &mut Context<Self>) {
+        self.sidebar_chat_menu = None;
+        self.tab_context_menu = None;
+        let text = self.settings.language;
+        let (placeholder, initial) = match &prompt {
+            SidebarOrgPrompt::NewFolder { .. } => {
+                (text.sidebar_new_folder_placeholder(), String::new())
+            }
+            SidebarOrgPrompt::EditTags { chat_id, .. } => {
+                let existing = self
+                    .chats
+                    .iter()
+                    .find(|c| &c.id == chat_id)
+                    .map(|c| c.tags.join(", "))
+                    .unwrap_or_default();
+                (text.sidebar_tags_placeholder(), existing)
+            }
+        };
+        self.sidebar_org_input.update(cx, |ti, cx| {
+            ti.placeholder = placeholder.to_owned();
+            ti.set_value(initial, cx);
+            ti.select_all();
+        });
+        self.sidebar_org_prompt = Some(prompt);
+        self.pending_sidebar_org_focus = true;
+        cx.notify();
+    }
+
+    pub fn commit_sidebar_org_prompt(&mut self, value: String, cx: &mut Context<Self>) {
+        let Some(prompt) = self.sidebar_org_prompt.take() else {
+            return;
+        };
+        self.pending_sidebar_org_focus = false;
+        self.pending_composer_focus = true;
+        match prompt {
+            SidebarOrgPrompt::NewFolder { assign_chat_id, .. } => {
+                self.create_sidebar_folder(&value, assign_chat_id.as_deref(), cx);
+            }
+            SidebarOrgPrompt::EditTags { chat_id, .. } => {
+                let tags = normalize_tags(&value);
+                self.set_chat_tags(&chat_id, tags, cx);
+            }
+        }
+    }
+
+    pub fn render_sidebar_chat_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(menu) = self.sidebar_chat_menu.clone() else {
+            return Empty.into_any_element();
+        };
+        let Some(chat) = self.chats.iter().find(|c| c.id == menu.chat_id).cloned() else {
+            self.sidebar_chat_menu = None;
+            return Empty.into_any_element();
+        };
+        let theme = self.theme();
+        let text = self.settings.language;
+        let mode = self.settings.motion;
+        let p = ease_reveal(mode.progress(MotionCue::PopoverIn, self.motion_age(menu.opened_at)));
+        let rise = 1.0 - ease_glide(p);
+        let travel = mode.travel(6.0, 2.0);
+        let folders = all_sidebar_folders(&self.sidebar_folders, &self.chats);
+
+        let menu_w = 224.0_f32;
+        let est_h = 240.0 + (folders.len().min(6) as f32) * 28.0;
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let left = f32::from(menu.anchor.x).clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
+        let top = f32::from(menu.anchor.y).clamp(
+            TITLEBAR_HEIGHT + 4.0,
+            (vp_h - est_h - 8.0).max(TITLEBAR_HEIGHT + 4.0),
+        );
+
+        type MenuClick = Box<dyn Fn(&mut UtterApp, &mut Window, &mut Context<UtterApp>)>;
+        let divider = || div().w_full().h(px(1.0)).my(px(3.0)).bg(theme.hairline());
+        let menu_row = |id: &'static str,
+                        hover_key: String,
+                        icon: &'static str,
+                        label: String,
+                        active: bool,
+                        danger: bool,
+                        hp: f32,
+                        on_click: MenuClick,
+                        cx: &mut Context<UtterApp>| {
+            let hk = hover_key;
             div()
-                .id(row_id)
-                .relative()
+                .id(SharedString::from(id))
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_1()
+                .gap_2()
+                .px_2p5()
+                .py(px(5.5))
                 .rounded(radius::SM)
-                .border(px(theme.border_width()))
-                .border_color(if is_active {
-                    theme.border_strong()
-                } else {
-                    hover_mix(gpui::rgba(0x00000000), theme.hairline(), row_hp)
-                })
                 .bg(hover_mix(
-                    if is_active {
-                        theme.surface
+                    if active {
+                        theme.accent_soft
                     } else {
                         gpui::rgba(0x00000000)
                     },
-                    theme.surface,
-                    row_hp,
+                    if danger {
+                        theme.accent_soft
+                    } else {
+                        theme.surface_2
+                    },
+                    hp,
                 ))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    this.set_hover(&row_hover_key, *hovered, cx);
+                .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                    this.set_hover(&hk, *h, cx);
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.select_chat(id_select.clone(), cx);
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.sidebar_chat_menu = None;
+                        on_click(this, window, cx);
                     }),
                 )
-                // The active marker paints inside the fixed-height virtual row.
-                .when(is_active, |el| {
-                    let (opacity, rest) = self.chrome_selection_reveal();
-                    let inset = 6.0 + self.settings.motion.travel(3.0, 0.0) * rest;
-                    el.child(
-                        div()
-                            .absolute()
-                            .left(px(4.0))
-                            .top(px(inset))
-                            .bottom(px(inset))
-                            .w(px(3.0))
-                            .rounded_full()
-                            .bg(with_alpha(theme.accent, 0.62 + 0.38 * opacity)),
-                    )
-                })
                 .child(
                     div()
                         .flex()
                         .flex_1()
                         .min_w_0()
                         .items_center()
-                        .gap_2p5()
-                        .pl_3()
-                        .py_2()
-                        .child(Icon::Chat.render(
-                            px(16.0),
-                            if is_active {
+                        .gap_2()
+                        .child(svg().path(icon).size(px(13.0)).flex_shrink_0().text_color(
+                            if danger || active {
                                 theme.accent_ink
                             } else {
-                                theme.muted
+                                hover_mix(theme.muted, theme.fg, hp)
                             },
-                            row_hp,
                         ))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
                                 .truncate()
                                 .text_size(typography::MD)
-                                .font_weight(if is_active {
+                                .font_weight(if active {
                                     FontWeight::SEMIBOLD
                                 } else {
                                     FontWeight::MEDIUM
                                 })
-                                .text_color(if is_active { theme.fg } else { theme.muted })
-                                .child(title),
+                                .text_color(if danger || active {
+                                    theme.accent_ink
+                                } else {
+                                    theme.fg
+                                })
+                                .child(label),
                         ),
                 )
-                .when(is_active || row_hp > 0.05, |el| {
+                .when(active, |el| {
                     el.child(
+                        svg()
+                            .path("icons/check.svg")
+                            .size(px(12.0))
+                            .flex_shrink_0()
+                            .text_color(theme.accent_ink),
+                    )
+                })
+        };
+
+        let hp_pin = self.hover_p("sbm:pin", HOVER_CONTROL, cx);
+        let hp_tags = self.hover_p("sbm:tags", HOVER_CONTROL, cx);
+        let hp_new_f = self.hover_p("sbm:newf", HOVER_CONTROL, cx);
+        let hp_rem_f = self.hover_p("sbm:remf", HOVER_CONTROL, cx);
+        let hp_fork = self.hover_p("sbm:fork", HOVER_CONTROL, cx);
+        let hp_rename = self.hover_p("sbm:rename", HOVER_CONTROL, cx);
+        let hp_del = self.hover_p("sbm:del", HOVER_CONTROL, cx);
+
+        let cid_pin = chat.id.clone();
+        let cid_tags = chat.id.clone();
+        let cid_new_f = chat.id.clone();
+        let cid_rem_f = chat.id.clone();
+        let cid_fork = chat.id.clone();
+        let cid_rename = chat.id.clone();
+        let title_rename = chat.title.clone();
+        let cid_del = chat.id.clone();
+
+        let mut card = div()
+            .id("sidebar-chat-menu-card")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top - rise * travel))
+            .opacity(p)
+            .w(px(menu_w))
+            .p(px(5.0))
+            .rounded(radius::MD)
+            .border(px(theme.border_width()))
+            .border_color(theme.border_strong())
+            .bg(theme.surface)
+            .shadow(scale_shadows(&theme.shadow_lg(), p))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(menu_row(
+                "sbm-pin",
+                "sbm:pin".into(),
+                if chat.pinned {
+                    "icons/pin-off.svg"
+                } else {
+                    "icons/pin.svg"
+                },
+                if chat.pinned {
+                    text.sidebar_unpin_chat().to_owned()
+                } else {
+                    text.sidebar_pin_chat().to_owned()
+                },
+                chat.pinned,
+                false,
+                hp_pin,
+                Box::new(move |this, _, cx| this.toggle_pin_chat(&cid_pin, cx)),
+                cx,
+            ))
+            .child(menu_row(
+                "sbm-tags",
+                "sbm:tags".into(),
+                "icons/tag.svg",
+                text.sidebar_edit_tags().to_owned(),
+                !chat.tags.is_empty(),
+                false,
+                hp_tags,
+                Box::new(move |this, _, cx| {
+                    this.open_sidebar_org_prompt(
+                        SidebarOrgPrompt::EditTags {
+                            chat_id: cid_tags.clone(),
+                            opened_at: Instant::now(),
+                        },
+                        cx,
+                    );
+                }),
+                cx,
+            ))
+            .child(divider())
+            .child(
+                div()
+                    .px_2p5()
+                    .py_0p5()
+                    .font_family(FONT_MONO)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.muted)
+                    .child(text.sidebar_move_to_folder().to_uppercase()),
+            );
+
+        for (fi, folder) in folders.iter().take(6).enumerate() {
+            let in_folder = chat
+                .folder
+                .as_deref()
+                .is_some_and(|cf| cf.eq_ignore_ascii_case(folder));
+            let hk = format!("sbm:f:{fi}");
+            let hp = self.hover_p(&hk, HOVER_CONTROL, cx);
+            let cid = chat.id.clone();
+            let f_name = folder.clone();
+            let row_id = SharedString::from(format!("sbm-folder-{fi}"));
+            card = card.child(
+                div()
+                    .id(row_id)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2p5()
+                    .py(px(5.0))
+                    .rounded(radius::SM)
+                    .bg(hover_mix(
+                        if in_folder {
+                            theme.accent_soft
+                        } else {
+                            gpui::rgba(0x00000000)
+                        },
+                        theme.surface_2,
+                        hp,
+                    ))
+                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                        this.set_hover(&hk, *h, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.sidebar_chat_menu = None;
+                            this.set_chat_folder(
+                                &cid,
+                                if in_folder {
+                                    None
+                                } else {
+                                    Some(f_name.clone())
+                                },
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
                         div()
                             .flex()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
-                            .gap_0p5()
-                            .pr_1()
-                            .flex_shrink_0()
-                            .opacity(if is_active {
-                                0.85 + 0.15 * row_hp
-                            } else {
-                                row_hp
-                            })
+                            .gap_2()
                             .child(
-                                div()
-                                    .id(rename_id)
-                                    .hint(self.settings.language.rename_chat(), cx)
-                                    .cursor_pointer()
-                                    .flex()
-                                    .size(px(26.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(radius::SM)
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(hover_mix(
-                                            gpui::rgba(0x00000000),
-                                            theme.line,
-                                            rename_hp,
-                                        ))
-                                    })
-                                    .bg(hover_mix(
-                                        gpui::rgba(0x00000000),
-                                        theme.surface_2,
-                                        rename_hp,
-                                    ))
-                                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                        this.set_hover(&rename_hover_key, *hovered, cx);
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            if this.start_rename(
-                                                id_rename.clone(),
-                                                title_rename.clone(),
-                                                cx,
-                                            ) {
-                                                let fh =
-                                                    this.rename_input.read(cx).focus_handle.clone();
-                                                fh.focus(window, cx);
-                                            }
-                                        }),
-                                    )
-                                    .child(Icon::Rename.render(
-                                        px(13.5),
-                                        hover_mix(theme.muted, theme.fg, rename_hp),
-                                        rename_hp,
-                                    )),
+                                svg()
+                                    .path("icons/folder.svg")
+                                    .size(px(12.5))
+                                    .flex_shrink_0()
+                                    .text_color(if in_folder {
+                                        theme.accent_ink
+                                    } else {
+                                        theme.muted
+                                    }),
                             )
                             .child(
                                 div()
-                                    .id(del_id)
-                                    .hint(self.settings.language.delete_chat(), cx)
-                                    .cursor_pointer()
-                                    .flex()
-                                    .size(px(26.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(radius::SM)
-                                    .when(theme.contrast, |el| {
-                                        el.border(px(1.5)).border_color(hover_mix(
-                                            gpui::rgba(0x00000000),
-                                            theme.accent,
-                                            del_hp,
-                                        ))
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(if in_folder {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
                                     })
-                                    .bg(hover_mix(
-                                        gpui::rgba(0x00000000),
-                                        theme.accent_soft,
-                                        del_hp,
-                                    ))
-                                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                        this.set_hover(&del_hover_key, *hovered, cx);
+                                    .text_color(if in_folder {
+                                        theme.accent_ink
+                                    } else {
+                                        theme.fg
+                                    })
+                                    .child(folder.clone()),
+                            ),
+                    )
+                    .when(in_folder, |el| {
+                        el.child(
+                            svg()
+                                .path("icons/check.svg")
+                                .size(px(11.5))
+                                .flex_shrink_0()
+                                .text_color(theme.accent_ink),
+                        )
+                    }),
+            );
+        }
+
+        if chat.folder.is_some() {
+            card = card.child(menu_row(
+                "sbm-rem-folder",
+                "sbm:remf".into(),
+                "icons/close.svg",
+                text.sidebar_remove_from_folder().to_owned(),
+                false,
+                false,
+                hp_rem_f,
+                Box::new(move |this, _, cx| this.set_chat_folder(&cid_rem_f, None, cx)),
+                cx,
+            ));
+        }
+
+        card = card
+            .child(menu_row(
+                "sbm-new-folder",
+                "sbm:newf".into(),
+                "icons/folder-plus.svg",
+                text.sidebar_new_folder().to_owned(),
+                false,
+                false,
+                hp_new_f,
+                Box::new(move |this, _, cx| {
+                    this.open_sidebar_org_prompt(
+                        SidebarOrgPrompt::NewFolder {
+                            assign_chat_id: Some(cid_new_f.clone()),
+                            opened_at: Instant::now(),
+                        },
+                        cx,
+                    );
+                }),
+                cx,
+            ))
+            .child(divider())
+            .child(menu_row(
+                "sbm-fork",
+                "sbm:fork".into(),
+                "icons/git-branch.svg",
+                text.fork_chat().to_owned(),
+                false,
+                false,
+                hp_fork,
+                Box::new(move |this, _, cx| this.fork_chat_latest(&cid_fork, None, cx)),
+                cx,
+            ))
+            .child(menu_row(
+                "sbm-rename",
+                "sbm:rename".into(),
+                "icons/edit.svg",
+                text.rename_chat().to_owned(),
+                false,
+                false,
+                hp_rename,
+                Box::new(move |this, window, cx| {
+                    if this.start_rename(cid_rename.clone(), title_rename.clone(), cx) {
+                        let fh = this.rename_input.read(cx).focus_handle.clone();
+                        fh.focus(window, cx);
+                    }
+                }),
+                cx,
+            ))
+            .child(menu_row(
+                "sbm-delete",
+                "sbm:del".into(),
+                "icons/trash.svg",
+                text.delete_chat().to_owned(),
+                false,
+                true,
+                hp_del,
+                Box::new(move |this, _, cx| this.delete_chat(&cid_del, cx)),
+                cx,
+            ));
+
+        div()
+            .id("sidebar-chat-menu-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.sidebar_chat_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.sidebar_chat_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
+    pub fn render_sidebar_org_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(prompt) = self.sidebar_org_prompt.clone() else {
+            return Empty.into_any_element();
+        };
+        let theme = self.theme();
+        let text = self.settings.language;
+        let mode = self.settings.motion;
+        let caret = self.caret_on();
+        let p =
+            ease_reveal(mode.progress(MotionCue::PopoverIn, self.motion_age(prompt.opened_at())));
+        let rise = 1.0 - ease_glide(p);
+        let travel = mode.travel(10.0, 4.0);
+
+        let (title, hint, existing_tags) = match &prompt {
+            SidebarOrgPrompt::NewFolder { .. } => {
+                (text.sidebar_new_folder().to_owned(), None, Vec::new())
+            }
+            SidebarOrgPrompt::EditTags { chat_id, .. } => {
+                let chat_title = self
+                    .chats
+                    .iter()
+                    .find(|c| &c.id == chat_id)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_default();
+                (
+                    text.sidebar_tags_title(&chat_title),
+                    Some(text.sidebar_tags_hint()),
+                    all_sidebar_tags(&self.chats),
+                )
+            }
+        };
+
+        let input_el = self.sidebar_org_input.update(cx, |ti, cx| {
+            ti.render_styled(theme, window, cx, px(32.0), px(13.0), caret)
+                .into_any_element()
+        });
+        let current_val = self.sidebar_org_input.read(cx).value.clone();
+        let current_tags = normalize_tags(&current_val);
+        let hp_save = self.hover_p("sborg:save", HOVER_CONTROL, cx);
+        let hp_cancel = self.hover_p("sborg:cancel", HOVER_CONTROL, cx);
+
+        div()
+            .id("sidebar-org-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(TITLEBAR_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(with_alpha(theme.overlay, p * 0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_4()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.sidebar_org_prompt = None;
+                    this.pending_composer_focus = true;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("sidebar-org-card")
+                    .occlude()
+                    .relative()
+                    .top(px(rise * travel))
+                    .opacity(p)
+                    .w(px(380.0))
+                    .max_w_full()
+                    .rounded(radius::XL)
+                    .border(px(theme.border_width()))
+                    .border_color(theme.border_strong())
+                    .bg(theme.surface)
+                    .shadow(scale_shadows(&theme.shadow_lg(), p))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.fg)
+                            .child(title),
+                    )
+                    .when_some(hint, |el, h| {
+                        el.child(div().text_size(px(12.0)).text_color(theme.muted).child(h))
+                    })
+                    .child(
+                        div()
+                            .px_2p5()
+                            .rounded(radius::MD)
+                            .border(px(theme.border_width()))
+                            .border_color(theme.accent)
+                            .bg(theme.bg)
+                            .child(input_el),
+                    )
+                    .when(!existing_tags.is_empty(), |el| {
+                        let mut wrap = div().flex().flex_wrap().gap_1p5();
+                        for tag in existing_tags {
+                            let active =
+                                current_tags.iter().any(|ct| ct.eq_ignore_ascii_case(&tag));
+                            let hk = format!("sborg:tag:{tag}");
+                            let hp = self.hover_p(&hk, HOVER_CONTROL, cx);
+                            let tag_click = tag.clone();
+                            let chip_id = SharedString::from(format!("sborg-tag-{tag}"));
+                            wrap = wrap.child(
+                                div()
+                                    .id(chip_id)
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(radius::SM)
+                                    .border(px(1.0))
+                                    .border_color(if active {
+                                        theme.accent
+                                    } else {
+                                        theme.hairline()
+                                    })
+                                    .bg(if active {
+                                        theme.accent_soft
+                                    } else {
+                                        hover_mix(theme.bg, theme.surface_2, hp)
+                                    })
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active {
+                                        theme.accent_ink
+                                    } else {
+                                        theme.muted
+                                    })
+                                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                                        this.set_hover(&hk, *h, cx);
                                     }))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.delete_chat(&id_delete, cx);
+                                            let raw = this.sidebar_org_input.read(cx).value.clone();
+                                            let mut tags = normalize_tags(&raw);
+                                            if let Some(pos) = tags
+                                                .iter()
+                                                .position(|t| t.eq_ignore_ascii_case(&tag_click))
+                                            {
+                                                tags.remove(pos);
+                                            } else {
+                                                tags.push(tag_click.clone());
+                                            }
+                                            let next = tags.join(", ");
+                                            this.sidebar_org_input
+                                                .update(cx, |ti, cx| ti.set_value(next, cx));
+                                            cx.notify();
                                         }),
                                     )
-                                    .child(Icon::Trash.render(
-                                        px(13.5),
-                                        hover_mix(theme.muted, theme.accent_ink, del_hp),
-                                        del_hp,
-                                    )),
+                                    .child(format!("#{tag}")),
+                            );
+                        }
+                        el.child(wrap)
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .id("sborg-cancel")
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(radius::MD)
+                                    .border(px(theme.border_width()))
+                                    .border_color(theme.hairline())
+                                    .bg(hover_mix(theme.bg, theme.surface_2, hp_cancel))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                        this.set_hover("sborg:cancel", *h, cx);
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.sidebar_org_prompt = None;
+                                            this.pending_composer_focus = true;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(text.cancel()),
+                            )
+                            .child(
+                                div()
+                                    .id("sborg-save")
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded(radius::MD)
+                                    .bg(hover_mix(theme.accent, theme.accent_hover, hp_save))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.on_accent)
+                                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                        this.set_hover("sborg:save", *h, cx);
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let val = this.sidebar_org_input.read(cx).value.clone();
+                                            this.commit_sidebar_org_prompt(val, cx);
+                                        }),
+                                    )
+                                    .child(text.save()),
                             ),
-                    )
-                })
-        })
-        .into_any_element()
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -981,6 +2629,8 @@ pub struct SidebarSearch {
     pub scroll: UniformListScrollHandle,
     /// Trimmed query the cached hits answer; empty means no results yet.
     query: String,
+    /// Whether the cached hits included `/book` document bodies.
+    searched_book_bodies: bool,
     /// `chats_rev` the cached hits were computed against.
     searched_rev: u64,
     /// Matching chat ids, in `chats` order.
@@ -988,9 +2638,11 @@ pub struct SidebarSearch {
     /// `hit_ids` resolved to current `chats` indexes as of `rows_rev`.
     rows: Vec<usize>,
     rows_rev: u64,
-    /// `(query, generation)` of the running search; results from any other
-    /// generation are stale and dropped.
-    in_flight: Option<(String, u64)>,
+    /// Virtualized display rows (headers + chats) built for the current render.
+    pub(super) display_rows: Vec<SidebarRow>,
+    /// `(query, include_book_bodies, generation)` of the running search; results
+    /// from any other generation are stale and dropped.
+    in_flight: Option<(String, bool, u64)>,
     generation: u64,
     task: Option<Task<()>>,
     /// Rename already scrolled into view, so its input stays mounted.
@@ -1033,10 +2685,11 @@ fn sidebar_scrollbar_metrics(oy: f32, h: f32, max_y: f32) -> Option<SidebarScrol
 }
 
 impl UtterApp {
-    /// Keeps cached results in step with the query and `chats_rev`. Cheap on
-    /// a cache hit; never filters on the UI thread.
+    /// Keeps cached results in step with the query, book-body mode, and `chats_rev`.
+    /// Cheap on a cache hit; never filters on the UI thread.
     fn refresh_sidebar_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search_query.trim();
+        let include_books = self.search_book_bodies;
         let rev = self.chats_rev;
         let s = &mut self.sidebar_search;
         if query.is_empty() {
@@ -1056,7 +2709,7 @@ impl UtterApp {
             resolve_rows(&self.chats, &s.hit_ids, &mut s.rows);
             s.rows_rev = rev;
         }
-        if s.query == query && s.searched_rev == rev {
+        if s.query == query && s.searched_book_bodies == include_books && s.searched_rev == rev {
             // Back to the cached query: a search for another one is obsolete.
             s.in_flight = None;
             s.task = None;
@@ -1064,17 +2717,17 @@ impl UtterApp {
         }
         if s.in_flight
             .as_ref()
-            .is_some_and(|(pending, _)| pending == query)
+            .is_some_and(|(pending, books, _)| pending == query && *books == include_books)
         {
             // Already searching this query; a chats change is picked up when
             // it lands and the next render finds `searched_rev` behind.
             return;
         }
-        let same_query = s.query == query;
+        let same_query = s.query == query && s.searched_book_bodies == include_books;
         s.generation += 1;
         let generation = s.generation;
         let query = query.to_string();
-        s.in_flight = Some((query.clone(), generation));
+        s.in_flight = Some((query.clone(), include_books, generation));
         let delay = same_query.then_some(RESEARCH_DELAY);
         s.task = Some(cx.spawn(async move |this, cx| {
             if let Some(delay) = delay {
@@ -1088,19 +2741,20 @@ impl UtterApp {
             let needle = query.clone();
             let (rows, ids) = cx
                 .background_spawn(async move {
-                    let rows = filter_chats(&chats, &needle);
+                    let rows = filter_chats_with_options(&chats, &needle, include_books);
                     let ids = rows.iter().map(|&i| chats[i].id.clone()).collect();
                     (rows, ids)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let s = &mut this.sidebar_search;
-                if s.in_flight.as_ref().map(|(_, g)| *g) != Some(generation) {
+                if s.in_flight.as_ref().map(|(_, _, g)| *g) != Some(generation) {
                     return;
                 }
                 s.in_flight = None;
                 s.task = None;
                 s.query = query;
+                s.searched_book_bodies = include_books;
                 s.searched_rev = rev;
                 s.hit_ids = ids;
                 s.rows = rows;
@@ -1112,6 +2766,25 @@ impl UtterApp {
                 cx.notify();
             });
         }));
+    }
+
+    fn rebuild_sidebar_display_rows(&mut self) {
+        let is_searching = self.sidebar_filtered();
+        let all_indices: Vec<usize>;
+        let visible: &[usize] = if is_searching {
+            &self.sidebar_search.rows
+        } else {
+            all_indices = (0..self.chats.len()).collect();
+            &all_indices
+        };
+        self.sidebar_search.display_rows = build_sidebar_rows(
+            &self.chats,
+            visible,
+            &self.sidebar_filter,
+            &self.collapsed_folders,
+            &self.sidebar_folders,
+            is_searching,
+        );
     }
 
     /// Whether the cached hits (possibly from an earlier query, kept visible
@@ -1127,41 +2800,39 @@ impl UtterApp {
             return;
         }
         self.sidebar_search.rename_shown = self.renaming_chat_id.clone();
-        let Some(id) = self.renaming_chat_id.as_deref() else {
+        let Some(id) = self.renaming_chat_id.clone() else {
             return;
         };
-        if let Some(row) = (0..self.sidebar_row_count())
-            .find(|&row| self.chats[self.sidebar_chat_index(row)].id == id)
-        {
+        let find_row = |rows: &[SidebarRow], chats: &[Arc<Conversation>]| {
+            rows.iter()
+                .position(|r| matches!(r, SidebarRow::Chat(ci) if chats[*ci].id == id))
+        };
+        if let Some(row) = find_row(&self.sidebar_search.display_rows, &self.chats) {
             self.sidebar_search
                 .scroll
                 .scroll_to_item(row, ScrollStrategy::Nearest);
-        } else if self.sidebar_filtered() {
-            // If an active sidebar search hides the chat being renamed, clear
-            // the filter so the inline rename editor mounts and receives keys.
-            self.search_query.clear();
-            self.search_input.update(cx, |ti, cx| ti.clear(cx));
-            if let Some(row) = self.chats.iter().position(|c| c.id == id) {
+        } else {
+            // Ensure an active filter, collapsed folder, or sidebar search
+            // never hides the inline rename editor.
+            if self.sidebar_filtered() {
+                self.search_query.clear();
+                self.search_input.update(cx, |ti, cx| ti.clear(cx));
+            }
+            self.sidebar_filter = SidebarFilter::All;
+            if let Some(folder) = self
+                .chats
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.folder.as_deref())
+            {
+                self.collapsed_folders.remove(&folder.to_lowercase());
+            }
+            self.rebuild_sidebar_display_rows();
+            if let Some(row) = find_row(&self.sidebar_search.display_rows, &self.chats) {
                 self.sidebar_search
                     .scroll
                     .scroll_to_item(row, ScrollStrategy::Nearest);
             }
-        }
-    }
-
-    fn sidebar_row_count(&self) -> usize {
-        if self.sidebar_filtered() {
-            self.sidebar_search.rows.len()
-        } else {
-            self.chats.len()
-        }
-    }
-
-    fn sidebar_chat_index(&self, row: usize) -> usize {
-        if self.sidebar_filtered() {
-            self.sidebar_search.rows[row]
-        } else {
-            row
         }
     }
 
@@ -1203,14 +2874,19 @@ impl UtterApp {
     }
 
     /// Chat that Enter in the search box opens: the first cached hit when it
-    /// answers the current query and chats, else a direct scan.
+    /// answers the current query, book-search mode, and chats, else a direct scan.
     pub(super) fn sidebar_first_match(&self) -> Option<String> {
         let query = self.search_query.trim();
+        let include_books = self.search_book_bodies;
         let s = &self.sidebar_search;
-        if !query.is_empty() && s.query == query && s.searched_rev == self.chats_rev {
+        if !query.is_empty()
+            && s.query == query
+            && s.searched_book_bodies == include_books
+            && s.searched_rev == self.chats_rev
+        {
             return s.rows.first().map(|&i| self.chats[i].id.clone());
         }
-        first_match(&self.chats, query).map(|c| c.id.clone())
+        first_match_with_options(&self.chats, query, include_books).map(|c| c.id.clone())
     }
 }
 
@@ -1237,23 +2913,45 @@ fn resolve_rows(chats: &[Arc<Conversation>], ids: &[String], rows: &mut Vec<usiz
 
 /// Indexes of chats whose title or message content contains `query`
 /// (Unicode case-insensitive); a blank query matches every chat.
+#[allow(dead_code)]
 pub fn filter_chats(chats: &[Arc<Conversation>], query: &str) -> Vec<usize> {
+    filter_chats_with_options(chats, query, false)
+}
+
+/// Same as [`filter_chats`], optionally scanning indexed `/book` document bodies
+/// and book metadata (title, author, TOC) when `include_book_bodies` is true.
+pub fn filter_chats_with_options(
+    chats: &[Arc<Conversation>],
+    query: &str,
+    include_book_bodies: bool,
+) -> Vec<usize> {
     let Some(q) = ChatQuery::new(query) else {
         return (0..chats.len()).collect();
     };
     chats
         .iter()
         .enumerate()
-        .filter(|(_, c)| q.matches(c))
+        .filter(|(_, c)| q.matches_with_options(c, include_book_bodies))
         .map(|(i, _)| i)
         .collect()
 }
 
 /// First chat [`filter_chats`] would list.
+#[allow(dead_code)]
 pub fn first_match<'a>(chats: &'a [Arc<Conversation>], query: &str) -> Option<&'a Conversation> {
+    first_match_with_options(chats, query, false)
+}
+
+pub fn first_match_with_options<'a>(
+    chats: &'a [Arc<Conversation>],
+    query: &str,
+    include_book_bodies: bool,
+) -> Option<&'a Conversation> {
     match ChatQuery::new(query) {
         None => chats.first(),
-        Some(q) => chats.iter().find(|c| q.matches(c)),
+        Some(q) => chats
+            .iter()
+            .find(|c| q.matches_with_options(c, include_book_bodies)),
     }
     .map(Arc::as_ref)
 }
@@ -1295,19 +2993,40 @@ impl ChatQuery {
         }
     }
 
+    #[allow(dead_code)]
     pub fn matches(&self, chat: &Conversation) -> bool {
-        if self.is_match(&chat.title) {
+        self.matches_with_options(chat, false)
+    }
+
+    pub fn matches_with_options(&self, chat: &Conversation, include_book_bodies: bool) -> bool {
+        if self.is_match(&chat.title)
+            || chat.folder.as_deref().is_some_and(|f| self.is_match(f))
+            || chat.tags.iter().any(|t| self.is_match(t))
+        {
             return true;
         }
         if chat.is_unloaded() {
-            return crate::storage::conversation_text_matches_on_disk(&chat.id, |t| {
-                self.is_match(t)
-            });
+            return crate::storage::conversation_text_matches_on_disk_with_books(
+                &chat.id,
+                include_book_bodies,
+                |t| self.is_match(t),
+            );
         }
+        let is_book_chat = chat.skill == Some(SkillId::Book);
         chat.messages.iter().any(|m| {
             self.is_match(&m.content)
                 || m.thinking.as_deref().is_some_and(|t| self.is_match(t))
-                || m.attachments.iter().any(|f| self.is_match(&f.name))
+                || m.attachments.iter().any(|f| {
+                    self.is_match(&f.name)
+                        || (include_book_bodies
+                            && f.kind != "IMAGE"
+                            && (is_book_chat || f.book_meta.is_some())
+                            && (f.book_meta.as_ref().is_some_and(|meta| {
+                                meta.title.as_deref().is_some_and(|t| self.is_match(t))
+                                    || meta.author.as_deref().is_some_and(|a| self.is_match(a))
+                                    || meta.toc.iter().any(|e| self.is_match(&e.title))
+                            }) || self.is_match(&f.text)))
+                })
                 || m.tool_info.as_ref().is_some_and(|i| {
                     self.is_match(&i.name)
                         || self.is_match(&i.args)
@@ -1388,6 +3107,10 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            pinned: false,
+            folder: None,
+            tags: Vec::new(),
+            forked_from: None,
             unloaded_meta: None,
         }
     }
@@ -1525,6 +3248,164 @@ mod tests {
         // Very tall list clamps thumb height to its minimum.
         let tiny = super::sidebar_scrollbar_metrics(0.0, 200.0, 10_000.0).unwrap();
         assert!((tiny.thumb_h - 28.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sidebar_organization_pins_folders_tags_and_collapsing() {
+        use super::{
+            SidebarFilter, SidebarRow, SidebarSectionKind, build_sidebar_rows, normalize_tags,
+        };
+        use std::collections::HashSet;
+
+        assert_eq!(
+            normalize_tags("  #Rust, design, RUST, , #Async "),
+            vec!["Rust", "design", "Async"]
+        );
+
+        let mut c0 = chat("Pinned note", Vec::new());
+        c0.pinned = true;
+        c0.tags = vec!["rust".into()];
+
+        let mut c1 = chat("API spec", Vec::new());
+        c1.folder = Some("Work".into());
+        c1.tags = vec!["rust".into(), "api".into()];
+
+        let c2 = chat("Loose chat", Vec::new());
+
+        let chats = vec![Arc::new(c0), Arc::new(c1), Arc::new(c2)];
+        let all = vec![0, 1, 2];
+        let explicit = vec!["Work".to_owned(), "EmptyFolder".to_owned()];
+
+        let rows = build_sidebar_rows(
+            &chats,
+            &all,
+            &SidebarFilter::All,
+            &HashSet::new(),
+            &explicit,
+            false,
+        );
+        assert_eq!(
+            rows,
+            vec![
+                SidebarRow::Header {
+                    kind: SidebarSectionKind::Pinned,
+                    count: 1,
+                    collapsed: false,
+                },
+                SidebarRow::Chat(0),
+                SidebarRow::Header {
+                    kind: SidebarSectionKind::Folder("Work".into()),
+                    count: 1,
+                    collapsed: false,
+                },
+                SidebarRow::Chat(1),
+                SidebarRow::Header {
+                    kind: SidebarSectionKind::Folder("EmptyFolder".into()),
+                    count: 0,
+                    collapsed: false,
+                },
+                SidebarRow::Header {
+                    kind: SidebarSectionKind::Recent,
+                    count: 1,
+                    collapsed: false,
+                },
+                SidebarRow::Chat(2),
+            ]
+        );
+
+        // Collapsing "Work" hides its child row while keeping the header.
+        let mut collapsed = HashSet::new();
+        collapsed.insert("work".to_owned());
+        let rows_collapsed = build_sidebar_rows(
+            &chats,
+            &all,
+            &SidebarFilter::All,
+            &collapsed,
+            &explicit,
+            false,
+        );
+        assert!(!rows_collapsed.contains(&SidebarRow::Chat(1)));
+
+        // Tag filter keeps only chats tagged `rust` (pinned first, then remaining).
+        let tag_rows = build_sidebar_rows(
+            &chats,
+            &all,
+            &SidebarFilter::Tag("RUST".into()),
+            &HashSet::new(),
+            &explicit,
+            false,
+        );
+        assert!(tag_rows.contains(&SidebarRow::Chat(0)));
+        assert!(tag_rows.contains(&SidebarRow::Chat(1)));
+        assert!(!tag_rows.contains(&SidebarRow::Chat(2)));
+    }
+
+    #[test]
+    fn sidebar_search_optionally_scans_book_bodies_and_skips_images() {
+        use crate::models::{AttachmentFile, BookMeta, BookTocEntry, SkillId};
+
+        let mut book_msg = message(Role::User, "Summarize chapter 2".into());
+        book_msg.attachments.push(AttachmentFile {
+            id: "att-book".into(),
+            name: "distributed.pdf".into(),
+            kind: "PDF".into(),
+            size: 512,
+            chars: 64,
+            text: "[Page 12]\nLamport timestamps establish causal partial order.".into(),
+            truncated: None,
+            book_meta: Some(BookMeta {
+                title: Some("Distributed Systems".into()),
+                author: Some("Leslie".into()),
+                page_count: Some(120),
+                toc: vec![BookTocEntry {
+                    title: "Logical Clocks".into(),
+                    page: 12,
+                    level: 0,
+                }],
+            }),
+            error: None,
+        });
+        book_msg.attachments.push(AttachmentFile {
+            id: "att-img".into(),
+            name: "diagram.png".into(),
+            kind: "IMAGE".into(),
+            size: 64,
+            chars: 0,
+            text: "data:image/png;base64,UNIQUE_IMAGE_PAYLOAD_TOKEN".into(),
+            truncated: None,
+            book_meta: None,
+            error: None,
+        });
+        let mut book_chat = chat("Reading notes", vec![book_msg]);
+        book_chat.skill = Some(SkillId::Book);
+        book_chat.folder = Some("Research".into());
+        book_chat.tags = vec!["systems".into()];
+
+        let chats = vec![Arc::new(book_chat)];
+
+        // Folder and tags always match standard sidebar search.
+        assert_eq!(super::filter_chats(&chats, "research"), vec![0]);
+        assert_eq!(super::filter_chats(&chats, "systems"), vec![0]);
+
+        // Book body text is skipped by default and matched when enabled.
+        assert!(super::filter_chats_with_options(&chats, "Lamport timestamps", false).is_empty());
+        assert_eq!(
+            super::filter_chats_with_options(&chats, "Lamport timestamps", true),
+            vec![0]
+        );
+        assert_eq!(
+            super::filter_chats_with_options(&chats, "Logical Clocks", true),
+            vec![0]
+        );
+        assert_eq!(
+            super::filter_chats_with_options(&chats, "Leslie", true),
+            vec![0]
+        );
+
+        // Base64 IMAGE payloads must never match even with book body search enabled.
+        assert!(
+            super::filter_chats_with_options(&chats, "UNIQUE_IMAGE_PAYLOAD_TOKEN", true).is_empty()
+        );
     }
 
     #[test]

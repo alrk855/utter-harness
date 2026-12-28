@@ -971,6 +971,10 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            pinned: false,
+            folder: None,
+            tags: Vec::new(),
+            forked_from: None,
             unloaded_meta: None,
             messages: vec![
                 Message {

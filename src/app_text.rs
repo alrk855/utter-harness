@@ -563,6 +563,45 @@ labels! {
     timeline_prev_prompt => "timeline.prev_prompt", "Previous prompt";
     timeline_next_prompt => "timeline.next_prompt", "Next prompt";
     continued_turn => "message.continued_turn", "Continued";
+    tab_has_draft => "tab.has_draft", "Draft";
+    command_fork_desc => "command.fork_desc", "Branch this chat into a new tab: /fork [title]";
+    fork_from_message => "chat.fork_from_message", "Fork from here";
+    fork_chat => "chat.fork", "Fork conversation";
+    toast_fork_empty => "toast.fork_empty", "Nothing to fork in an empty chat.";
+    toast_stop_before_fork => "toast.stop_before_fork", "Stop the current reply before forking.";
+    generate_reply => "chat.generate_reply", "Generate reply";
+    shortcut_command_palette => "shortcut.command_palette", "Command palette";
+    palette_placeholder => "palette.placeholder", "Jump to chat, command, theme, or setting…";
+    palette_cat_chats => "palette.cat.chats", "Chats";
+    palette_cat_actions => "palette.cat.actions", "Actions";
+    palette_cat_commands => "palette.cat.commands", "Slash Commands";
+    palette_cat_themes => "palette.cat.themes", "Themes";
+    palette_cat_settings => "palette.cat.settings", "Settings";
+    palette_badge_active => "palette.badge.active", "Active";
+    palette_toggle_contrast => "palette.toggle_contrast", "Toggle Strong Contrast";
+    palette_no_matches => "palette.no_matches", "No matching chats or commands.";
+    palette_footer_nav => "palette.footer.nav", "↑↓ navigate · ↵ run";
+    palette_footer_prefixes => "palette.footer.prefixes", "> commands · # chats";
+    toast_contrast_strong => "toast.contrast_strong", "Strong contrast enabled.";
+    toast_contrast_default => "toast.contrast_default", "Default contrast restored.";
+    sidebar_pin_chat => "sidebar.pin_chat", "Pin chat";
+    sidebar_unpin_chat => "sidebar.unpin_chat", "Unpin chat";
+    sidebar_pinned_badge => "sidebar.pinned_badge", "Pinned";
+    sidebar_section_pinned => "sidebar.section.pinned", "Pinned";
+    sidebar_section_chats => "sidebar.section.chats", "Chats";
+    sidebar_all_chats => "sidebar.filter.all", "All";
+    sidebar_new_folder => "sidebar.new_folder", "New folder";
+    sidebar_new_folder_placeholder => "sidebar.new_folder.placeholder", "Folder name…";
+    sidebar_remove_from_folder => "sidebar.remove_from_folder", "Remove from folder";
+    sidebar_delete_folder => "sidebar.delete_folder", "Delete folder";
+    sidebar_edit_tags => "sidebar.edit_tags", "Edit tags…";
+    sidebar_tags_placeholder => "sidebar.tags.placeholder", "rust, design, urgent…";
+    sidebar_tags_hint => "sidebar.tags.hint", "Separate tags with commas. Click a tag below to toggle it.";
+    sidebar_move_to_folder => "sidebar.move_to_folder", "Folder";
+    sidebar_search_books_on => "sidebar.search_books.on", "Searching inside /book documents (click to turn off)";
+    sidebar_search_books_off => "sidebar.search_books.off", "Also search inside /book document bodies";
+    sidebar_empty_filter => "sidebar.empty_filter", "No conversations in this filter.";
+    save => "action.save", "Save";
 }
 
 impl Language {
@@ -581,6 +620,71 @@ impl Language {
 
     pub fn goal_evidence(self, evidence: &str) -> String {
         phrase!(self, "goal.evidence", "Evidence: {evidence}", evidence)
+    }
+
+    pub fn forked_from_parent(self, parent: &str) -> String {
+        phrase!(self, "chat.forked_from_parent", "From {parent}", parent)
+    }
+
+    pub fn forked_from_tooltip(self, parent: &str) -> String {
+        phrase!(
+            self,
+            "chat.forked_from_tooltip",
+            "Branched from “{parent}” — click to open original",
+            parent
+        )
+    }
+
+    pub fn branch_count_badge(self, count: usize) -> String {
+        if count == 1 {
+            phrase!(self, "chat.branch_count.one", "{count} branch", count)
+        } else {
+            phrase!(self, "chat.branch_count.other", "{count} branches", count)
+        }
+    }
+
+    pub fn toast_forked(self, title: &str) -> String {
+        phrase!(self, "toast.forked", "Branched into “{title}”.", title)
+    }
+
+    pub fn palette_theme_item(self, theme_name: &str) -> String {
+        phrase!(
+            self,
+            "palette.theme_item",
+            "Theme: {theme_name}",
+            theme_name
+        )
+    }
+
+    pub fn palette_settings_item(self, section: &str) -> String {
+        phrase!(
+            self,
+            "palette.settings_item",
+            "Settings: {section}",
+            section
+        )
+    }
+
+    pub fn toast_folder_created(self, name: &str) -> String {
+        phrase!(
+            self,
+            "toast.folder_created",
+            "Created folder “{name}”.",
+            name
+        )
+    }
+
+    pub fn toast_folder_deleted(self, name: &str) -> String {
+        phrase!(
+            self,
+            "toast.folder_deleted",
+            "Removed folder “{name}”. Chats were kept in Recent.",
+            name
+        )
+    }
+
+    pub fn sidebar_tags_title(self, title: &str) -> String {
+        phrase!(self, "sidebar.tags_title", "Tags for “{title}”", title)
     }
 
     // Saved reasons are English fallbacks or feedback from the model.

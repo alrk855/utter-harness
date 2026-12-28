@@ -1,7 +1,7 @@
 use crate::app_text::Language;
 use crate::models::{
-    Conversation, ExportBundle, PersistedState, Role, Settings, SkillId, UnloadedConversationMeta,
-    Usage,
+    Conversation, ExportBundle, ForkOrigin, PersistedState, Role, Settings, SkillId,
+    UnloadedConversationMeta, Usage,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -409,6 +409,14 @@ struct ConversationSummaryRaw {
     skill: Option<SkillId>,
     #[serde(default)]
     prediction_usage: Vec<PredictionUsageSummaryRaw>,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    forked_from: Option<ForkOrigin>,
     #[serde(
         default,
         deserialize_with = "crate::models::deserialize_display_metadata"
@@ -458,6 +466,10 @@ impl ConversationSummaryRaw {
             goal: None,
             compaction: None,
             prediction_usage: Vec::new(),
+            pinned: self.pinned,
+            folder: self.folder,
+            tags: self.tags,
+            forked_from: self.forked_from,
             unloaded_meta: Some(Arc::new(UnloadedConversationMeta {
                 // Running and verifying also restore paused after a restart.
                 paused_goal: self
@@ -507,14 +519,70 @@ struct SearchConversationRaw {
     #[serde(default)]
     title: String,
     #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
     messages: Vec<SearchMessageRaw>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchBookAttachmentRaw {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    book_meta: Option<crate::models::BookMeta>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchBookMessageRaw {
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    attachments: Vec<SearchBookAttachmentRaw>,
+    #[serde(default)]
+    tool_info: Option<SearchToolInfoRaw>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchBookConversationRaw {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    skill: Option<SkillId>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    messages: Vec<SearchBookMessageRaw>,
+}
+
 /// Checks whether a persisted conversation matches `matches_text` across the
-/// same fields as `ChatQuery::matches` (title, message content, thinking,
-/// attachment names, tool name/args/summary) while skipping attachment bodies
-/// and diffs during JSON deserialization.
+/// same fields as `ChatQuery::matches` (title, folder, tags, message content,
+/// thinking, attachment names, tool name/args/summary) while skipping
+/// attachment bodies and diffs during JSON deserialization.
+#[allow(dead_code)]
 pub fn conversation_text_matches_on_disk(id: &str, matches_text: impl Fn(&str) -> bool) -> bool {
+    conversation_text_matches_on_disk_with_books(id, false, matches_text)
+}
+
+/// Same as [`conversation_text_matches_on_disk`], optionally also scanning
+/// indexed `/book` attachment bodies and metadata (never base64 `IMAGE` data).
+pub fn conversation_text_matches_on_disk_with_books(
+    id: &str,
+    include_book_bodies: bool,
+    matches_text: impl Fn(&str) -> bool,
+) -> bool {
     if id.trim().is_empty() {
         return false;
     }
@@ -522,14 +590,44 @@ pub fn conversation_text_matches_on_disk(id: &str, matches_text: impl Fn(&str) -
     let Ok(mut reader) = open_json_reader(&path) else {
         return false;
     };
-    let Ok(conv) = serde_json::from_reader::<_, SearchConversationRaw>(&mut reader) else {
+    if !include_book_bodies {
+        let Ok(conv) = serde_json::from_reader::<_, SearchConversationRaw>(&mut reader) else {
+            return false;
+        };
+        return matches_text(&conv.title)
+            || conv.folder.as_deref().is_some_and(&matches_text)
+            || conv.tags.iter().any(|t| matches_text(t))
+            || conv.messages.iter().any(|m| {
+                matches_text(&m.content)
+                    || m.thinking.as_deref().is_some_and(&matches_text)
+                    || m.attachments.iter().any(|f| matches_text(&f.name))
+                    || m.tool_info.as_ref().is_some_and(|i| {
+                        matches_text(&i.name)
+                            || matches_text(&i.args)
+                            || i.summary.as_deref().is_some_and(&matches_text)
+                    })
+            });
+    }
+    let Ok(conv) = serde_json::from_reader::<_, SearchBookConversationRaw>(&mut reader) else {
         return false;
     };
+    let is_book_chat = conv.skill == Some(SkillId::Book);
     matches_text(&conv.title)
+        || conv.folder.as_deref().is_some_and(&matches_text)
+        || conv.tags.iter().any(|t| matches_text(t))
         || conv.messages.iter().any(|m| {
             matches_text(&m.content)
                 || m.thinking.as_deref().is_some_and(&matches_text)
-                || m.attachments.iter().any(|f| matches_text(&f.name))
+                || m.attachments.iter().any(|f| {
+                    matches_text(&f.name)
+                        || (f.kind != "IMAGE"
+                            && (is_book_chat || f.book_meta.is_some())
+                            && (f.book_meta.as_ref().is_some_and(|meta| {
+                                meta.title.as_deref().is_some_and(&matches_text)
+                                    || meta.author.as_deref().is_some_and(&matches_text)
+                                    || meta.toc.iter().any(|e| matches_text(&e.title))
+                            }) || matches_text(&f.text)))
+                })
                 || m.tool_info.as_ref().is_some_and(|i| {
                     matches_text(&i.name)
                         || matches_text(&i.args)
@@ -1192,6 +1290,10 @@ pub fn load_state_with_warning() -> (PersistedState, Option<StorageWarnings>) {
     (state, warning)
 }
 
+fn is_false_ref(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LightState<'a> {
@@ -1205,6 +1307,12 @@ struct LightState<'a> {
     open_tabs: &'a Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned_tabs: &'a Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_dark_theme: Option<crate::theme::ThemeMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sidebar_folders: &'a Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false_ref")]
+    search_book_bodies: bool,
 }
 
 #[allow(dead_code)]
@@ -1361,6 +1469,10 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
                     full.title = conv.title.clone();
                     full.updated_at = conv.updated_at;
                     full.skill = conv.skill;
+                    full.pinned = conv.pinned;
+                    full.folder = conv.folder.clone();
+                    full.tags = conv.tags.clone();
+                    full.forked_from = conv.forked_from.clone();
                     transaction.write(&path, &serde_json::to_vec_pretty(&full)?)?;
                 } else {
                     transaction.write(&path, &serde_json::to_vec_pretty(conv)?)?;
@@ -1443,6 +1555,9 @@ fn save_state_with_gen(state: &PersistedState, rev: u64) -> Result<()> {
             intro_seen: state.intro_seen,
             open_tabs: &state.open_tabs,
             pinned_tabs: &state.pinned_tabs,
+            last_dark_theme: state.last_dark_theme,
+            sidebar_folders: &state.sidebar_folders,
+            search_book_bodies: state.search_book_bodies,
         };
         let json = serde_json::to_vec_pretty(&light_state)?;
         transaction.write(&state_path(), &json)?;
@@ -1884,6 +1999,10 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            pinned: false,
+            folder: None,
+            tags: Vec::new(),
+            forked_from: None,
             unloaded_meta: None,
         })
     }
@@ -2637,6 +2756,10 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            pinned: false,
+            folder: None,
+            tags: Vec::new(),
+            forked_from: None,
             unloaded_meta: None,
         });
         let closed = Arc::new(Conversation {
@@ -2666,6 +2789,10 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            pinned: false,
+            folder: None,
+            tags: Vec::new(),
+            forked_from: None,
             unloaded_meta: None,
         });
 
@@ -2783,5 +2910,191 @@ mod tests {
         let (reloaded, warning2) = load_state_with_warning();
         assert!(warning2.is_none(), "{warning2:?}");
         assert_eq!(reloaded.pinned_tabs, vec!["closed".to_string()]);
+    }
+
+    #[test]
+    fn sidebar_organization_fork_origin_and_on_disk_book_search_round_trip() {
+        const CHILD: &str = "UTTER_STORAGE_ORG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("utter-org-{}", uuid::Uuid::new_v4()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage::tests::sidebar_organization_fork_origin_and_on_disk_book_search_round_trip",
+                    "--nocapture",
+                ])
+                .env_remove("API_KEY")
+                .env_remove("ABL_API_KEY")
+                .env_remove("SUBQ_API_KEY")
+                .env_remove("TAVILY_API_KEY")
+                .env("UTTER_STATE_DIR", &dir)
+                .env("UTTER_ENV_FILE", dir.join("missing.env"))
+                .env(CHILD, &dir)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let _lock = lock_profile(&dir).unwrap();
+
+        let book_msg = crate::models::Message {
+            id: "bm1".into(),
+            role: Role::User,
+            content: "Study notes".into(),
+            created_at: Some(1_000),
+            error: None,
+            interruption: None,
+            notice: None,
+            thinking: None,
+            thought_ms: None,
+            work_ms: None,
+            model: None,
+            usage: None,
+            tokens_per_second: None,
+            attachments: vec![
+                crate::models::AttachmentFile {
+                    id: "book-1".into(),
+                    name: "consensus.pdf".into(),
+                    kind: "PDF".into(),
+                    size: 1024,
+                    chars: 52,
+                    text: "[Page 4]\nPaxos guarantees safety under async networks.".into(),
+                    truncated: None,
+                    book_meta: Some(crate::models::BookMeta {
+                        title: Some("Consensus Primer".into()),
+                        author: Some("Lamport".into()),
+                        page_count: Some(40),
+                        toc: vec![crate::models::BookTocEntry {
+                            title: "Safety Proofs".into(),
+                            page: 4,
+                            level: 0,
+                        }],
+                    }),
+                    error: None,
+                },
+                crate::models::AttachmentFile {
+                    id: "img-1".into(),
+                    name: "diagram.png".into(),
+                    kind: "IMAGE".into(),
+                    size: 32,
+                    chars: 0,
+                    text: "data:image/png;base64,NEVER_SCAN_IMAGE_BODY".into(),
+                    truncated: None,
+                    book_meta: None,
+                    error: None,
+                },
+            ],
+            suggestion: None,
+            tool_calls: None,
+            tool_call_id: None,
+            tool_info: None,
+        };
+
+        let active = chat("active", "Active", 200);
+        let closed_book = Arc::new(Conversation {
+            id: "book-closed".into(),
+            title: "Reading Room".into(),
+            messages: vec![book_msg],
+            created_at: 100,
+            updated_at: 150,
+            skill: Some(SkillId::Book),
+            compaction: None,
+            goal: None,
+            prediction_usage: Vec::new(),
+            pinned: true,
+            folder: Some("Research".into()),
+            tags: vec!["distributed".into(), "papers".into()],
+            forked_from: Some(ForkOrigin {
+                parent_chat_id: "active".into(),
+                parent_title: "Active".into(),
+                from_message_id: "m0".into(),
+                message_count: 1,
+            }),
+            unloaded_meta: None,
+        });
+
+        let state = PersistedState {
+            conversations: vec![active, closed_book],
+            active_id: Some("active".into()),
+            sidebar_folders: vec!["Research".into(), "Archive".into()],
+            search_book_bodies: true,
+            ..Default::default()
+        };
+        save_state_now(&state).unwrap();
+
+        let (mut loaded, warning) = load_state_with_warning();
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(loaded.sidebar_folders, vec!["Research", "Archive"]);
+        assert!(loaded.search_book_bodies);
+
+        let stub = loaded
+            .conversations
+            .iter()
+            .find(|c| c.id == "book-closed")
+            .unwrap();
+        assert!(stub.is_unloaded());
+        assert!(stub.pinned);
+        assert_eq!(stub.folder.as_deref(), Some("Research"));
+        assert_eq!(stub.tags, vec!["distributed", "papers"]);
+        assert_eq!(
+            stub.forked_from.as_ref().map(|f| f.parent_chat_id.as_str()),
+            Some("active")
+        );
+
+        // On-disk search matches folder/tags always, book bodies only when enabled,
+        // and never matches IMAGE data URLs.
+        assert!(conversation_text_matches_on_disk_with_books(
+            "book-closed",
+            false,
+            |t| t.contains("Research")
+        ));
+        assert!(conversation_text_matches_on_disk_with_books(
+            "book-closed",
+            false,
+            |t| t.contains("distributed")
+        ));
+        assert!(!conversation_text_matches_on_disk_with_books(
+            "book-closed",
+            false,
+            |t| t.contains("Paxos guarantees safety")
+        ));
+        assert!(conversation_text_matches_on_disk_with_books(
+            "book-closed",
+            true,
+            |t| t.contains("Paxos guarantees safety")
+        ));
+        assert!(conversation_text_matches_on_disk_with_books(
+            "book-closed",
+            true,
+            |t| t.contains("Safety Proofs")
+        ));
+        assert!(!conversation_text_matches_on_disk_with_books(
+            "book-closed",
+            true,
+            |t| t.contains("NEVER_SCAN_IMAGE_BODY")
+        ));
+
+        // Mutating organization fields on an unloaded stub preserves messages on disk.
+        let pos = loaded
+            .conversations
+            .iter()
+            .position(|c| c.id == "book-closed")
+            .unwrap();
+        {
+            let c = Arc::make_mut(&mut loaded.conversations[pos]);
+            c.pinned = false;
+            c.folder = Some("Archive".into());
+            c.tags.push("consensus".into());
+        }
+        save_state_now(&loaded).unwrap();
+
+        let full = load_conversation("book-closed").unwrap();
+        assert!(!full.pinned);
+        assert_eq!(full.folder.as_deref(), Some("Archive"));
+        assert_eq!(full.tags, vec!["distributed", "papers", "consensus"]);
+        assert_eq!(full.messages.len(), 1);
+        assert_eq!(full.messages[0].attachments.len(), 2);
     }
 }
