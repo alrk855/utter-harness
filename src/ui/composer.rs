@@ -1060,6 +1060,7 @@ impl UtterApp {
                                                     SlashCommandId::Export => (Icon::Export, text.command_export_desc()),
                                                     SlashCommandId::Theme => (Icon::Theme, text.command_theme_desc()),
                                                     SlashCommandId::Rename => (Icon::Rename, text.command_rename_desc()),
+                                                    SlashCommandId::Fork => (Icon::Fork, text.command_fork_desc()),
                                                     SlashCommandId::Stats => (Icon::Chat, text.command_stats_desc()),
                                                     SlashCommandId::Settings => (Icon::Settings, text.command_settings_desc()),
                                                 };

@@ -1455,6 +1455,8 @@ impl UtterApp {
                 Role::User => {
                     let copy_msg_id = msg.id.clone();
                     let edit_id = msg.id.clone();
+                    let fork_chat_id = chat_id.to_owned();
+                    let fork_msg_id = msg.id.clone();
                     let collapse_id = first.id.clone();
                     let collapse_id_bar = first.id.clone();
                     let ck = copy_key.clone();
@@ -1739,6 +1741,87 @@ impl UtterApp {
                                                 }),
                                                 cx,
                                             ))
+                                            .when(run.is_none(), |el| {
+                                                el.child(icon_action_btn(
+                                                    "fork-user",
+                                                    keyboard_enabled,
+                                                    text.fork_from_message(),
+                                                    "icons/git-branch.svg",
+                                                    false,
+                                                    get_hover(
+                                                        &format!("msg:{msg_id}:fork-user"),
+                                                        HOVER_ICON,
+                                                        cx,
+                                                    ),
+                                                    theme,
+                                                    cx.listener({
+                                                        let key = format!("msg:{msg_id}:fork-user");
+                                                        move |this, hovered: &bool, _, cx| {
+                                                            this.set_hover(&key, *hovered, cx)
+                                                        }
+                                                    }),
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.fork_from_message(
+                                                            &fork_chat_id,
+                                                            &fork_msg_id,
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                    cx,
+                                                ))
+                                            })
+                                            .when(is_last && run.is_none(), |el| {
+                                                let gen_hp = get_hover(
+                                                    &format!("msg:{msg_id}:gen-reply"),
+                                                    HOVER_CONTROL,
+                                                    cx,
+                                                );
+                                                let gen_key = format!("msg:{msg_id}:gen-reply");
+                                                el.child(
+                                                    div()
+                                                        .id("gen-reply-user")
+                                                        .when(keyboard_enabled, |b| b.tab_index(0))
+                                                        .role(gpui::Role::Button)
+                                                        .cursor_pointer()
+                                                        .ml_1()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded(radius::SM)
+                                                        .border(px(theme.border_width()))
+                                                        .border_color(hover_mix(
+                                                            theme.hairline(),
+                                                            theme.accent,
+                                                            gen_hp,
+                                                        ))
+                                                        .bg(hover_mix(
+                                                            theme.surface,
+                                                            theme.accent_soft,
+                                                            gen_hp,
+                                                        ))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(hover_mix(
+                                                            theme.fg,
+                                                            theme.accent_ink,
+                                                            gen_hp,
+                                                        ))
+                                                        .on_hover(cx.listener(
+                                                            move |this, hovered: &bool, _, cx| {
+                                                                this.set_hover(
+                                                                    &gen_key, *hovered, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.regenerate_last(
+                                                                CompletionOverrides::default(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(text.generate_reply()),
+                                                )
+                                            })
                                             .child(icon_action_btn(
                                                 "collapse-user",
                                                 keyboard_enabled,
@@ -2404,6 +2487,8 @@ impl UtterApp {
                             }
                             let ck = copy_key.clone();
                             let copy_msg_id = msg.id.clone();
+                            let fork_asst_chat_id = chat_id.to_owned();
+                            let fork_asst_msg_id = msg.id.clone();
                             let collapse_id_asst = first.id.clone();
                             body = body.child(
                                 div()
@@ -2492,6 +2577,36 @@ impl UtterApp {
                                                     ))
                                                 },
                                             )
+                                            .when(run.is_none(), |el| {
+                                                el.child(icon_action_btn(
+                                                    "fork-asst",
+                                                    keyboard_enabled,
+                                                    text.fork_from_message(),
+                                                    "icons/git-branch.svg",
+                                                    false,
+                                                    get_hover(
+                                                        &format!("msg:{msg_id}:fork-asst"),
+                                                        HOVER_ICON,
+                                                        cx,
+                                                    ),
+                                                    theme,
+                                                    cx.listener({
+                                                        let key = format!("msg:{msg_id}:fork-asst");
+                                                        move |this, hovered: &bool, _, cx| {
+                                                            this.set_hover(&key, *hovered, cx)
+                                                        }
+                                                    }),
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.fork_from_message(
+                                                            &fork_asst_chat_id,
+                                                            &fork_asst_msg_id,
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                    cx,
+                                                ))
+                                            })
                                             .child(icon_action_btn(
                                                 "collapse-asst",
                                                 keyboard_enabled,
