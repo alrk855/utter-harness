@@ -22,6 +22,7 @@ pub(super) enum Icon {
     Send,
     Stop,
     ScrollDown,
+    Fork,
 }
 
 impl Icon {
@@ -61,6 +62,7 @@ impl Icon {
             Self::Send => "icons/send-arrow.svg",
             Self::Stop => "icons/stop-square.svg",
             Self::ScrollDown => "icons/arrow-down.svg",
+            Self::Fork => "icons/git-branch.svg",
         };
         if t == 0.0 || (t == 1.0 && matches!(self, Self::Theme | Self::Settings | Self::Sidebar)) {
             let mut el = svg()
@@ -215,6 +217,19 @@ impl Icon {
                         let r = 7.0 + 2.0 * t;
                         line(&mut path, 12.0, 12.0 - r, 12.0, 12.0 + r);
                         line(&mut path, 12.0 - r, 12.0, 12.0 + r, 12.0);
+                    }
+                    Self::Fork => {
+                        let r = 2.5 + 0.3 * t;
+                        let radii = point(scale * r, scale * r);
+                        for (cx, cy) in [(7.0, 6.0), (17.0 + 0.8 * t, 8.0 - 0.5 * t), (7.0, 18.0)] {
+                            path.move_to(p(cx - r, cy));
+                            path.arc_to(radii, px(0.0), false, true, p(cx + r, cy));
+                            path.arc_to(radii, px(0.0), false, true, p(cx - r, cy));
+                            path.close();
+                        }
+                        line(&mut path, 7.0, 8.5 + 0.3 * t, 7.0, 15.5 - 0.3 * t);
+                        path.move_to(p(17.0 + 0.8 * t, 10.5 - 0.2 * t));
+                        path.curve_to(p(7.0, 15.5), p(17.0 + 0.8 * t, 15.5));
                     }
                     Self::Export => icon_motion::download(&mut path, p, t),
                     Self::Rename => {

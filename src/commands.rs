@@ -13,6 +13,7 @@ pub enum SlashCommandId {
     Usage,
     Theme,
     Rename,
+    Fork,
     Stats,
     Settings,
 }
@@ -101,6 +102,13 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         slug: "rename",
         name: "Rename",
         trigger: "/rename",
+        kind: SlashCommandKind::Action,
+    },
+    SlashCommandDef {
+        id: SlashCommandId::Fork,
+        slug: "fork",
+        name: "Fork",
+        trigger: "/fork",
         kind: SlashCommandKind::Action,
     },
     SlashCommandDef {

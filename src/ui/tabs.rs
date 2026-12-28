@@ -1617,6 +1617,15 @@ impl UtterApp {
             let is_generating = chat_id_opt
                 .as_deref()
                 .is_some_and(|id| self.is_generating(id));
+            let has_draft = !is_active
+                && chat_id_opt
+                    .as_deref()
+                    .is_some_and(|id| self.has_saved_tab_draft(Some(id)));
+            let tab_tooltip = if has_draft {
+                format!("{title} · {}", text.tab_has_draft())
+            } else {
+                title.clone()
+            };
             let base_inactive_bg = hover_mix(theme.sidebar, theme.surface_2, 0.48 * cf);
             let inactive_bg =
                 hover_mix(base_inactive_bg, theme.surface_2, hp_tab * (0.7 + 0.3 * cf));
@@ -1717,7 +1726,7 @@ impl UtterApp {
 
             let inner = div()
                 .id(ElementId::Name(elem_id.into()))
-                .hint_text(title.clone(), cx)
+                .hint_text(tab_tooltip, cx)
                 .relative()
                 .flex()
                 .items_end()
@@ -1818,6 +1827,15 @@ impl UtterApp {
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .bg(theme.accent),
+                            )
+                        })
+                        .when(!is_generating && has_draft, |el| {
+                            el.child(
+                                div()
+                                    .size(px(5.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(with_alpha(theme.accent, 0.72)),
                             )
                         })
                         .when(!icon_only_pinned, |el| {
@@ -1984,6 +2002,10 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            pinned: false,
+            folder: None,
+            tags: Vec::new(),
+            forked_from: None,
             unloaded_meta: None,
         })
     }

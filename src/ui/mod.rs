@@ -1,6 +1,7 @@
 pub mod animations;
 pub mod app;
 mod book_cache;
+pub mod command_palette;
 mod completion;
 pub mod composer;
 mod conversations;

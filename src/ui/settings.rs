@@ -3668,6 +3668,10 @@ impl UtterApp {
         };
 
         let workspace_rows: Vec<AnyElement> = [
+            (
+                text.shortcut_command_palette(),
+                &[mod_key, "Shift", "P"][..],
+            ),
             (text.new_chat(), &[mod_key, "K"][..]),
             (text.shortcut_new_tab(), &[mod_key, "T"][..]),
             (text.shortcut_close_tab(), &[mod_key, "W"][..]),

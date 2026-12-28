@@ -165,6 +165,65 @@ struct StashedDraft {
     files: Vec<AttachmentFile>,
 }
 
+/// Identifies which tab owns a saved composer draft.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum TabDraftKey {
+    Chat(String),
+    Pending,
+}
+
+/// Unsent composer text, cursor/selection, staged attachments, and pending skill
+/// preserved while switching between tabs.
+pub(super) struct TabDraft {
+    pub(super) input: super::text_input::TextBuffer,
+    pub(super) files: Vec<AttachmentFile>,
+    pub(super) skill: Option<SkillId>,
+}
+
+impl TabDraft {
+    fn is_empty(&self) -> bool {
+        self.input.value.is_empty() && self.files.is_empty() && self.skill.is_none()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TabDraftStore {
+    drafts: HashMap<TabDraftKey, TabDraft>,
+}
+
+impl TabDraftStore {
+    pub(super) fn save(
+        &mut self,
+        key: TabDraftKey,
+        input: super::text_input::TextBuffer,
+        files: Vec<AttachmentFile>,
+        skill: Option<SkillId>,
+    ) {
+        let draft = TabDraft {
+            input,
+            files,
+            skill,
+        };
+        if draft.is_empty() {
+            self.drafts.remove(&key);
+        } else {
+            self.drafts.insert(key, draft);
+        }
+    }
+
+    pub(super) fn take(&mut self, key: &TabDraftKey) -> Option<TabDraft> {
+        self.drafts.remove(key)
+    }
+
+    pub(super) fn remove(&mut self, key: &TabDraftKey) {
+        self.drafts.remove(key);
+    }
+
+    pub(super) fn has_draft(&self, key: &TabDraftKey) -> bool {
+        self.drafts.contains_key(key)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AttachmentBatchId {
     generation: u64,
@@ -543,6 +602,20 @@ pub struct UtterApp {
     pub open_tabs: Vec<String>,
     /// Subset of `open_tabs` pinned to the left of the tab strip.
     pub pinned_tabs: Vec<String>,
+    /// User-created sidebar folders (persisted even when empty).
+    pub sidebar_folders: Vec<String>,
+    /// Optional sidebar search mode: also scan indexed `/book` document bodies.
+    pub search_book_bodies: bool,
+    /// Active sidebar organization filter (`All`, `Folder`, `Tag`).
+    pub sidebar_filter: super::sidebar::SidebarFilter,
+    /// Lowercased folder names currently collapsed in the sidebar.
+    pub collapsed_folders: HashSet<String>,
+    /// Open right-click context menu on a sidebar chat row.
+    pub(super) sidebar_chat_menu: Option<super::sidebar::SidebarChatMenu>,
+    /// Compact organizer modal for creating a folder or editing tags.
+    pub(super) sidebar_org_prompt: Option<super::sidebar::SidebarOrgPrompt>,
+    pub sidebar_org_input: Entity<TextInput>,
+    pub pending_sidebar_org_focus: bool,
     /// Active right-click tab context menu, if open.
     pub(super) tab_context_menu: Option<super::tabs::TabContextMenu>,
     /// Most-recently-selected chat IDs used to bound cached Markdown across tabs.
@@ -647,6 +720,7 @@ pub struct UtterApp {
     pub composer_input: Entity<TextInput>,
     pub pending_attachments: Vec<AttachmentFile>,
     composer_session: ComposerSession,
+    pub(super) tab_drafts: TabDraftStore,
     pub pending_skill: Option<SkillId>,
     /// Session-only model override set via `/switch` (never persisted to Settings).
     pub session_model_override: Option<String>,
@@ -663,6 +737,8 @@ pub struct UtterApp {
     pub rename_input: Entity<TextInput>,
 
     // Popovers & Modals
+    pub command_palette: super::command_palette::CommandPaletteState,
+    pub command_palette_input: Entity<TextInput>,
     pub settings_open: bool,
     pub settings_ui: SettingsUiState,
     pub model_dropdown_open: bool,
@@ -727,6 +803,9 @@ pub struct UtterApp {
     pub pending_composer_focus: bool,
     pub pending_settings_focus: bool,
     pub pending_settings_search_focus: bool,
+    pub pending_command_palette_focus: bool,
+    pub pending_sidebar_search_focus: bool,
+    pub pending_thread_find_focus: bool,
     pub root_focus: FocusHandle,
 
     // First-launch intro overlay (`None` once dismissed)
@@ -768,12 +847,17 @@ fn repair_chat_selection(
 enum GlobalShortcut {
     CycleTab(bool),
     JumpPrompt(isize),
+    CommandPalette,
     Command(String),
     None,
 }
 
 fn classify_global_shortcut(key: &str, modifiers: Modifiers) -> GlobalShortcut {
     let command = modifiers.control || modifiers.platform;
+    // Ctrl+Shift+P / Cmd+Shift+P opens the unified command palette.
+    if command && modifiers.shift && !modifiers.alt && normalize_shortcut_key(key).as_ref() == "p" {
+        return GlobalShortcut::CommandPalette;
+    }
     // Tab is routed before the generic unshifted Command branch so both
     // Ctrl+Tab and Ctrl+Shift+Tab reach the tab cycler.
     if command && !modifiers.alt && key == "tab" {
@@ -909,6 +993,10 @@ impl UtterApp {
             cx.new(|cx| TextInput::new(language.book_index_search_placeholder(), false, cx));
         let settings_search_input =
             cx.new(|cx| TextInput::new(language.settings_search_placeholder(), false, cx));
+        let command_palette_input =
+            cx.new(|cx| TextInput::new(language.palette_placeholder(), false, cx));
+        let sidebar_org_input =
+            cx.new(|cx| TextInput::new(language.sidebar_new_folder_placeholder(), false, cx));
 
         let greeting_input = cx.new(|cx| {
             TextInput::new(language.greeting_placeholder(), false, cx)
@@ -964,6 +1052,8 @@ impl UtterApp {
             &rename_input,
             &book_search_input,
             &settings_search_input,
+            &command_palette_input,
+            &sidebar_org_input,
             &greeting_input,
             &system_prompt_input,
             &api_key_input,
@@ -1093,6 +1183,56 @@ impl UtterApp {
                 this.close_top_overlay(cx);
             }
         })
+        .detach();
+
+        cx.subscribe(
+            &sidebar_org_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Submit(val) if this.sidebar_org_prompt.is_some() => {
+                    this.commit_sidebar_org_prompt(val.clone(), cx);
+                }
+                TextInputEvent::Escape => {
+                    this.close_top_overlay(cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe(
+            &command_palette_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(val) => {
+                    this.command_palette.query = val.clone();
+                    this.command_palette.selected = 0;
+                    this.command_palette.reveal_selection = true;
+                    cx.notify();
+                }
+                TextInputEvent::ArrowUp if this.command_palette.open => {
+                    let count = this.filtered_command_palette_items().len();
+                    this.command_palette.move_selection(true, count);
+                    cx.notify();
+                }
+                TextInputEvent::ArrowDown if this.command_palette.open => {
+                    let count = this.filtered_command_palette_items().len();
+                    this.command_palette.move_selection(false, count);
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) if this.command_palette.open => {
+                    let items = this.filtered_command_palette_items();
+                    if let Some(item) = items
+                        .get(this.command_palette.selected)
+                        .or_else(|| items.first())
+                    {
+                        this.execute_palette_action(item.action.clone(), cx);
+                    }
+                }
+                TextInputEvent::Escape => {
+                    this.close_top_overlay(cx);
+                }
+                _ => {}
+            },
+        )
         .detach();
 
         cx.subscribe(
@@ -1410,6 +1550,14 @@ impl UtterApp {
             intro_seen: persisted.intro_seen,
             open_tabs,
             pinned_tabs,
+            sidebar_folders: persisted.sidebar_folders,
+            search_book_bodies: persisted.search_book_bodies,
+            sidebar_filter: super::sidebar::SidebarFilter::All,
+            collapsed_folders: HashSet::new(),
+            sidebar_chat_menu: None,
+            sidebar_org_prompt: None,
+            sidebar_org_input,
+            pending_sidebar_org_focus: false,
             tab_context_menu: None,
             recent_chats,
             new_tab_pending: false,
@@ -1491,6 +1639,7 @@ impl UtterApp {
             composer_input,
             pending_attachments: Vec::new(),
             composer_session: ComposerSession::default(),
+            tab_drafts: TabDraftStore::default(),
             pending_skill: None,
             session_model_override: None,
             editing_message_id: None,
@@ -1502,6 +1651,8 @@ impl UtterApp {
             thread_find_query: String::new(),
             renaming_chat_id: None,
             rename_input,
+            command_palette: Default::default(),
+            command_palette_input,
             settings_open: false,
             settings_ui: SettingsUiState::default(),
             model_dropdown_open: false,
@@ -1560,6 +1711,9 @@ impl UtterApp {
             pending_composer_focus: false,
             pending_settings_focus: false,
             pending_settings_search_focus: false,
+            pending_command_palette_focus: false,
+            pending_sidebar_search_focus: false,
+            pending_thread_find_focus: false,
             root_focus: cx.focus_handle(),
             intro: (!persisted.intro_seen).then(|| IntroState::new(now, motion)),
         };
@@ -1853,24 +2007,32 @@ impl UtterApp {
         {
             self.usage_bars_opened_at = None;
         }
-        let popover_animating = self.usage_anim.is_some()
-            || self.book_index_anim.is_some()
-            || self.import_anim.is_some()
-            || self.suggestion_anim.is_some()
-            || self.usage_bars_opened_at.is_some()
-            || self
-                .tab_context_menu
-                .as_ref()
-                .is_some_and(|m| motion.progress(PopoverIn, self.motion_age(m.opened_at)) < 1.0)
-            || (self.pending_approval.is_some()
-                && motion.progress(PopoverIn, self.motion_age(self.approval_opened_at)) < 1.0)
-            || (self.pending_restore.is_some()
-                && motion.progress(PopoverIn, self.motion_age(self.restore_opened_at)) < 1.0)
-            || ((self.book_index_open
-                || self.usage_open
-                || self.suggestion_modal.is_some()
-                || self.pending_import.is_some())
-                && motion.progress(PopoverIn, self.motion_age(self.popover_opened_at)) < 1.0);
+        let palette_animating = self.command_palette.advance(now, motion);
+        let popover_animating =
+            palette_animating
+                || self.usage_anim.is_some()
+                || self.book_index_anim.is_some()
+                || self.import_anim.is_some()
+                || self.suggestion_anim.is_some()
+                || self.usage_bars_opened_at.is_some()
+                || self.tab_context_menu.as_ref().is_some_and(|m| {
+                    motion.progress(PopoverIn, self.motion_age(m.opened_at)) < 1.0
+                })
+                || self.sidebar_chat_menu.as_ref().is_some_and(|m| {
+                    motion.progress(PopoverIn, self.motion_age(m.opened_at)) < 1.0
+                })
+                || self.sidebar_org_prompt.as_ref().is_some_and(|m| {
+                    motion.progress(PopoverIn, self.motion_age(m.opened_at())) < 1.0
+                })
+                || (self.pending_approval.is_some()
+                    && motion.progress(PopoverIn, self.motion_age(self.approval_opened_at)) < 1.0)
+                || (self.pending_restore.is_some()
+                    && motion.progress(PopoverIn, self.motion_age(self.restore_opened_at)) < 1.0)
+                || ((self.book_index_open
+                    || self.usage_open
+                    || self.suggestion_modal.is_some()
+                    || self.pending_import.is_some())
+                    && motion.progress(PopoverIn, self.motion_age(self.popover_opened_at)) < 1.0);
         let empty_span = motion
             .duration(EmptyHero)
             .max(motion.stagger(2, 2) + motion.duration(StarterRow));
@@ -1968,7 +2130,9 @@ impl UtterApp {
             let cleared_timeline = inactive_or_hidden
                 && (this.timeline_hovered.take().is_some()
                     || this.timeline_pressed.take().is_some());
-            let cleared_tab_menu = inactive_or_hidden && this.tab_context_menu.take().is_some();
+            let cleared_tab_menu = inactive_or_hidden
+                && (this.tab_context_menu.take().is_some()
+                    || this.sidebar_chat_menu.take().is_some());
             if this.sync_decor(window, now) != was_live
                 || resumed_toast
                 || cleared_timeline
@@ -2088,6 +2252,7 @@ impl UtterApp {
             }
         } else {
             self.popover_exit = None;
+            self.command_palette.anim = None;
             self.usage_anim = None;
             self.book_index_anim = None;
             self.import_anim = None;
@@ -2134,6 +2299,8 @@ impl UtterApp {
             &self.rename_input,
             &self.book_search_input,
             &self.settings_search_input,
+            &self.command_palette_input,
+            &self.sidebar_org_input,
             &self.greeting_input,
             &self.system_prompt_input,
             &self.api_key_input,
@@ -2558,6 +2725,8 @@ impl UtterApp {
             open_tabs: self.open_tabs.clone(),
             pinned_tabs: self.pinned_tabs.clone(),
             last_dark_theme: Some(self.last_dark_theme),
+            sidebar_folders: self.sidebar_folders.clone(),
+            search_book_bodies: self.search_book_bodies,
         };
         crate::storage::save_state_ordered(state);
     }
@@ -3335,6 +3504,7 @@ impl UtterApp {
                 &self.settings_search_input,
                 language.settings_search_placeholder(),
             ),
+            (&self.command_palette_input, language.palette_placeholder()),
             (
                 &self.system_prompt_input,
                 language.system_prompt_placeholder(),
@@ -3597,12 +3767,14 @@ impl UtterApp {
         self.chats_rev += 1;
         self.books_cache = None;
         self.message_list_chat = None;
-        if self.active_id.is_none() {
-            self.active_id = self.chats.first().map(|c| c.id.clone());
-            if let Some(id) = &self.active_id
-                && !self.open_tabs.contains(id)
-            {
-                self.open_tabs.push(id.clone());
+        if self.active_id.is_none()
+            && let Some(first_id) = self.chats.first().map(|c| c.id.clone())
+        {
+            self.save_current_tab_draft(cx);
+            self.active_id = Some(first_id.clone());
+            self.load_tab_draft(&TabDraftKey::Chat(first_id.clone()), cx);
+            if !self.open_tabs.contains(&first_id) {
+                self.open_tabs.push(first_id);
             }
             self.new_tab_pending = false;
         }
@@ -4119,6 +4291,14 @@ impl UtterApp {
                     cx.notify();
                 }
             }
+            SlashCommandId::Fork => {
+                let Some(id) = self.active_id.clone() else {
+                    self.show_toast(self.settings.language.toast_fork_empty(), None, cx);
+                    return;
+                };
+                let custom = (!args.trim().is_empty()).then_some(args.trim());
+                self.fork_chat_latest(&id, custom, cx);
+            }
             SlashCommandId::Rename => {
                 let title = args.trim();
                 let Some(id) = self.active_id.clone() else {
@@ -4499,6 +4679,10 @@ impl UtterApp {
                 goal: None,
                 compaction: None,
                 prediction_usage: Vec::new(),
+                pinned: false,
+                folder: None,
+                tags: Vec::new(),
+                forked_from: None,
                 unloaded_meta: None,
             };
             self.chats.insert(0, Arc::new(conv));
@@ -4591,6 +4775,69 @@ impl UtterApp {
             CompletionOverrides::default(),
             cx,
         );
+    }
+
+    pub(super) fn current_draft_key(&self) -> TabDraftKey {
+        match self.active_id.as_ref() {
+            Some(id) => TabDraftKey::Chat(id.clone()),
+            None => TabDraftKey::Pending,
+        }
+    }
+
+    pub(super) fn has_saved_tab_draft(&self, chat_id: Option<&str>) -> bool {
+        let key = match chat_id {
+            Some(id) => TabDraftKey::Chat(id.to_owned()),
+            None => TabDraftKey::Pending,
+        };
+        self.tab_drafts.has_draft(&key)
+    }
+
+    /// Saves the active tab's composer text, cursor/selection, staged attachments,
+    /// and pending skill before switching to another tab. Any active message edit
+    /// or in-flight attachment load is cleanly unwound first.
+    pub(super) fn save_current_tab_draft(&mut self, cx: &mut Context<Self>) {
+        self.restore_edit_draft(cx);
+        let key = self.current_draft_key();
+        let input = self.composer_input.update(cx, |ti, cx| {
+            let multiline = ti.multiline;
+            let saved = std::mem::replace(
+                &mut ti.buffer,
+                super::text_input::TextBuffer::new(multiline),
+            );
+            cx.notify();
+            saved
+        });
+        let files = std::mem::take(&mut self.pending_attachments);
+        let skill = self.pending_skill.take();
+        self.tab_drafts.save(key, input, files, skill);
+        self.close_slash_palette();
+    }
+
+    /// Restores the saved composer draft for `key`, or clears the composer if none.
+    pub(super) fn load_tab_draft(&mut self, key: &TabDraftKey, cx: &mut Context<Self>) {
+        self.close_slash_palette();
+        if let Some(draft) = self.tab_drafts.take(key) {
+            self.composer_input.update(cx, |ti, cx| {
+                ti.buffer = draft.input;
+                cx.notify();
+            });
+            self.pending_attachments = draft.files;
+            self.pending_skill = draft.skill;
+        } else {
+            self.composer_input.update(cx, |ti, cx| ti.clear(cx));
+            self.pending_attachments.clear();
+            self.pending_skill = None;
+        }
+    }
+
+    /// Discards the currently mounted composer draft (e.g. when deleting the active
+    /// chat or explicitly closing the transient "New chat" tab).
+    pub(super) fn clear_current_composer_draft(&mut self, cx: &mut Context<Self>) {
+        self.restore_edit_draft(cx);
+        self.composer_input.update(cx, |ti, cx| ti.clear(cx));
+        self.pending_attachments.clear();
+        self.pending_skill = None;
+        self.close_slash_palette();
     }
 
     /// Also invalidates in-flight file loads when switching chats without an edit.
@@ -5019,11 +5266,18 @@ impl UtterApp {
             self.close_import_modal(cx);
         } else if self.suggestion_modal.is_some() {
             self.close_suggestion_modal(cx);
+        } else if self.command_palette.open {
+            self.close_command_palette(true, cx);
+            return;
+        } else if self.sidebar_org_prompt.take().is_some() {
+            self.pending_sidebar_org_focus = false;
+            self.pending_composer_focus = true;
         } else if self.usage_open {
             self.close_usage_modal(cx);
         } else if self.book_index_open {
             self.close_book_index_modal(cx);
-        } else if self.tab_context_menu.take().is_some() {
+        } else if self.tab_context_menu.take().is_some() || self.sidebar_chat_menu.take().is_some()
+        {
         } else if self.prediction_ui.is_open() {
             self.prediction_ui.close();
         } else if self.slash_palette.is_open() {
@@ -5087,6 +5341,8 @@ impl UtterApp {
             || self.pending_approval.is_some()
             || self.pending_import.is_some()
             || self.suggestion_modal.is_some()
+            || self.command_palette.open
+            || self.sidebar_org_prompt.is_some()
             || self.usage_open
             || self.book_index_open
             || self.settings_open
@@ -5154,12 +5410,26 @@ impl UtterApp {
             }
             return;
         }
+        if matches!(
+            classify_global_shortcut(ks.key.as_str(), ks.modifiers),
+            GlobalShortcut::CommandPalette
+        ) && self.intro.is_none()
+            && self.pending_restore.is_none()
+            && self.pending_approval.is_none()
+            && self.pending_import.is_none()
+            && self.suggestion_modal.is_none()
+        {
+            self.toggle_command_palette(cx);
+            cx.stop_propagation();
+            return;
+        }
         if ctrl
             && self.intro.is_none()
             && self.pending_restore.is_none()
             && self.pending_approval.is_none()
             && self.pending_import.is_none()
             && self.suggestion_modal.is_none()
+            && !self.command_palette.open
             && !self.usage_open
             && !self.book_index_open
         {
@@ -5207,8 +5477,9 @@ impl UtterApp {
         if self.has_blocking_modal() {
             return;
         }
-        if self.tab_context_menu.is_some() {
+        if self.tab_context_menu.is_some() || self.sidebar_chat_menu.is_some() {
             self.tab_context_menu = None;
+            self.sidebar_chat_menu = None;
             cx.notify();
         }
         if ks.key == "tab" && !ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt {
@@ -5247,6 +5518,7 @@ impl UtterApp {
                 self.jump_adjacent_prompt(direction, cx);
                 cx.stop_propagation();
             }
+            GlobalShortcut::CommandPalette => {}
             GlobalShortcut::Command(norm_key) => {
                 if norm_key == "k" {
                     self.new_chat(cx);
@@ -5289,7 +5561,34 @@ impl Render for UtterApp {
         }
         // Settle before choosing focus so None can dismiss and focus in one paint.
         self.settle_intro();
-        if self.pending_composer_focus && self.intro.is_none() && !self.settings_open {
+        if self.pending_sidebar_org_focus
+            && self.sidebar_org_prompt.is_some()
+            && self.intro.is_none()
+        {
+            self.pending_sidebar_org_focus = false;
+            let fh = self.sidebar_org_input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        } else if self.pending_command_palette_focus
+            && self.command_palette.open
+            && self.intro.is_none()
+        {
+            self.pending_command_palette_focus = false;
+            let fh = self.command_palette_input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        } else if self.pending_sidebar_search_focus && self.search_open && self.intro.is_none() {
+            self.pending_sidebar_search_focus = false;
+            let fh = self.search_input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        } else if self.pending_thread_find_focus && self.thread_find_open && self.intro.is_none() {
+            self.pending_thread_find_focus = false;
+            let fh = self.thread_find_input.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+        } else if self.pending_composer_focus
+            && self.intro.is_none()
+            && !self.settings_open
+            && !self.command_palette.open
+            && self.sidebar_org_prompt.is_none()
+        {
             self.pending_composer_focus = false;
             let fh = self.composer_input.read(cx).focus_handle.clone();
             window.focus(&fh, cx);
@@ -5316,6 +5615,9 @@ impl Render for UtterApp {
         let theme = self.theme();
         let sb_eased = self.sidebar_anim;
         let stage_ml = px(10.0 * (1.0 - sb_eased));
+        let palette_visible = self
+            .command_palette
+            .is_visible(Instant::now(), self.settings.motion);
         let settings_visible =
             self.settings_ui
                 .is_visible(self.settings_open, Instant::now(), self.settings.motion);
@@ -5323,7 +5625,9 @@ impl Render for UtterApp {
         let book_visible = self.is_modal_anim_visible(ModalKind::BookIndex);
         let import_visible = self.is_modal_anim_visible(ModalKind::Import);
         let suggestion_visible = self.is_modal_anim_visible(ModalKind::Suggestion);
-        let toast_above_modal = settings_visible
+        let toast_above_modal = palette_visible
+            || self.sidebar_org_prompt.is_some()
+            || settings_visible
             || usage_visible
             || book_visible
             || import_visible
@@ -5454,9 +5758,21 @@ impl Render for UtterApp {
                     .when(self.tab_context_menu.is_some(), |el| {
                         el.child(self.render_tab_context_menu(window, cx))
                     })
+                    // Right-click sidebar chat context menu.
+                    .when(self.sidebar_chat_menu.is_some(), |el| {
+                        el.child(self.render_sidebar_chat_menu(window, cx))
+                    })
+                    // Sidebar folder / tags organizer dialog.
+                    .when(self.sidebar_org_prompt.is_some(), |el| {
+                        el.child(self.render_sidebar_org_prompt(window, cx))
+                    })
                     // Centered floating Settings modal (smooth entrance & exit).
                     .when(settings_visible, |el| {
                         el.child(self.render_settings_modal(window, cx))
+                    })
+                    // Unified keyboard command palette (Ctrl+Shift+P).
+                    .when(palette_visible, |el| {
+                        el.child(self.render_command_palette(window, cx))
                     })
                     // Modals (Usage, Book Index, Import & Suggestion Modal)
                     .when(usage_visible, |el| {
@@ -5512,6 +5828,8 @@ impl Drop for UtterApp {
             open_tabs: self.open_tabs.clone(),
             pinned_tabs: self.pinned_tabs.clone(),
             last_dark_theme: Some(self.last_dark_theme),
+            sidebar_folders: self.sidebar_folders.clone(),
+            search_book_bodies: self.search_book_bodies,
         };
         if let Err(error) = crate::storage::save_state_now(&state) {
             // Native dialogs belong to main, after the GPUI event loop and
@@ -5641,6 +5959,38 @@ mod shortcut_tests {
         assert_eq!(
             classify_global_shortcut("k", ctrl),
             GlobalShortcut::Command("k".into())
+        );
+        assert_eq!(
+            classify_global_shortcut(
+                "p",
+                Modifiers {
+                    shift: true,
+                    ..ctrl
+                }
+            ),
+            GlobalShortcut::CommandPalette
+        );
+        assert_eq!(
+            classify_global_shortcut(
+                "P",
+                Modifiers {
+                    platform: true,
+                    shift: true,
+                    ..Default::default()
+                }
+            ),
+            GlobalShortcut::CommandPalette
+        );
+        assert_eq!(
+            classify_global_shortcut(
+                "p",
+                Modifiers {
+                    shift: true,
+                    alt: true,
+                    ..ctrl
+                }
+            ),
+            GlobalShortcut::None
         );
         assert_eq!(
             classify_global_shortcut("tab", Modifiers { alt: true, ..ctrl }),
@@ -5864,6 +6214,70 @@ mod draft_tests {
             pending.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             [added_id.as_str()]
         );
+    }
+
+    #[test]
+    fn tab_draft_store_isolates_text_cursor_files_and_skill_per_tab() {
+        use super::{SkillId, TabDraftKey, TabDraftStore};
+
+        let mut store = TabDraftStore::default();
+        let mut buf_a = TextBuffer::new(true);
+        buf_a.set_value("prompt for chat A");
+        buf_a.set_cursor(6, false);
+        let file_a = create_pasted_image_attachment(b"img-a", "png").unwrap();
+        let file_a_id = file_a.id.clone();
+
+        let mut buf_b = TextBuffer::new(true);
+        buf_b.set_value("prompt for chat B");
+        buf_b.set_cursor(10, false);
+
+        let mut buf_pending = TextBuffer::new(true);
+        buf_pending.set_value("draft for new chat");
+
+        store.save(TabDraftKey::Chat("a".into()), buf_a, vec![file_a], None);
+        store.save(TabDraftKey::Chat("b".into()), buf_b, Vec::new(), None);
+        store.save(
+            TabDraftKey::Pending,
+            buf_pending,
+            Vec::new(),
+            Some(SkillId::Book),
+        );
+
+        assert!(store.has_draft(&TabDraftKey::Chat("a".into())));
+        assert!(store.has_draft(&TabDraftKey::Chat("b".into())));
+        assert!(store.has_draft(&TabDraftKey::Pending));
+        assert!(!store.has_draft(&TabDraftKey::Chat("c".into())));
+
+        // Empty save prunes the entry.
+        store.save(
+            TabDraftKey::Chat("b".into()),
+            TextBuffer::new(true),
+            Vec::new(),
+            None,
+        );
+        assert!(!store.has_draft(&TabDraftKey::Chat("b".into())));
+        assert!(store.take(&TabDraftKey::Chat("b".into())).is_none());
+
+        // Chat A keeps its exact buffer, cursor, and staged attachment.
+        let restored_a = store.take(&TabDraftKey::Chat("a".into())).unwrap();
+        assert_eq!(restored_a.input.value, "prompt for chat A");
+        assert_eq!(restored_a.input.cursor, 6);
+        assert_eq!(restored_a.files.len(), 1);
+        assert_eq!(restored_a.files[0].id, file_a_id);
+        assert_eq!(restored_a.skill, None);
+        assert!(!store.has_draft(&TabDraftKey::Chat("a".into())));
+
+        // Pending keeps its skill and draft independently.
+        let restored_pending = store.take(&TabDraftKey::Pending).unwrap();
+        assert_eq!(restored_pending.input.value, "draft for new chat");
+        assert_eq!(restored_pending.skill, Some(SkillId::Book));
+
+        // Removing a deleted chat drops only that chat's draft.
+        let mut buf_d = TextBuffer::new(true);
+        buf_d.set_value("temp");
+        store.save(TabDraftKey::Chat("d".into()), buf_d, Vec::new(), None);
+        store.remove(&TabDraftKey::Chat("d".into()));
+        assert!(!store.has_draft(&TabDraftKey::Chat("d".into())));
     }
 }
 

@@ -1234,6 +1234,10 @@ fn test_storage_export_import() {
         compaction: None,
         goal: None,
         prediction_usage: Vec::new(),
+        pinned: false,
+        folder: None,
+        tags: Vec::new(),
+        forked_from: None,
         unloaded_meta: None,
     };
 
@@ -2395,6 +2399,9 @@ fn test_new_slash_commands_parse_and_match() {
     let p = parse_slash_command("/rename My Trip").unwrap();
     assert_eq!(p.id, SlashCommandId::Rename);
     assert_eq!(p.args, "My Trip");
+    let p = parse_slash_command("/fork Alt Approach").unwrap();
+    assert_eq!(p.id, SlashCommandId::Fork);
+    assert_eq!(p.args, "Alt Approach");
     let p = parse_slash_command("/export").unwrap();
     assert_eq!(p.id, SlashCommandId::Export);
     let p = parse_slash_command("/goal ship tests and verify").unwrap();
@@ -2417,6 +2424,8 @@ fn test_new_slash_commands_parse_and_match() {
     assert!(cmds.iter().any(|c| c.id == SlashCommandId::Theme));
     let (_, cmds) = match_slash_menu("/re").unwrap();
     assert!(cmds.iter().any(|c| c.id == SlashCommandId::Rename));
+    let (_, cmds) = match_slash_menu("/fo").unwrap();
+    assert!(cmds.iter().any(|c| c.id == SlashCommandId::Fork));
     let (_, cmds) = match_slash_menu("/e").unwrap();
     assert!(cmds.iter().any(|c| c.id == SlashCommandId::Export));
     assert!(cmds.iter().any(|c| c.id == SlashCommandId::Effort));

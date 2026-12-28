@@ -296,6 +296,21 @@ impl UnloadedConversationMeta {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Provenance recorded when a conversation is branched (forked) from an
+/// earlier message in another conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkOrigin {
+    pub parent_chat_id: String,
+    pub parent_title: String,
+    pub from_message_id: String,
+    pub message_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Conversation {
@@ -320,6 +335,14 @@ pub struct Conversation {
     pub compaction: Option<CompactionState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prediction_usage: Vec<crate::prediction_usage::PredictionUsage>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<ForkOrigin>,
     #[serde(skip)]
     pub unloaded_meta: Option<Arc<UnloadedConversationMeta>>,
 }
@@ -341,6 +364,10 @@ impl Conversation {
             goal: None,
             compaction: None,
             prediction_usage: Vec::new(),
+            pinned: self.pinned,
+            folder: self.folder.clone(),
+            tags: self.tags.clone(),
+            forked_from: self.forked_from.clone(),
             unloaded_meta: Some(Arc::new(meta)),
         }
     }
@@ -1153,6 +1180,12 @@ pub struct PersistedState {
     /// so toggling away from `Light` restores it across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_dark_theme: Option<ThemeMode>,
+    /// User-created sidebar folders (preserved even when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidebar_folders: Vec<String>,
+    /// Optional sidebar search mode: also scan indexed `/book` document bodies.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub search_book_bodies: bool,
 }
 
 impl Default for PersistedState {
@@ -1167,6 +1200,8 @@ impl Default for PersistedState {
             open_tabs: Vec::new(),
             pinned_tabs: Vec::new(),
             last_dark_theme: None,
+            sidebar_folders: Vec::new(),
+            search_book_bodies: false,
         }
     }
 }
@@ -1244,6 +1279,10 @@ mod tests {
             compaction: None,
             goal: None,
             prediction_usage: Vec::new(),
+            pinned: false,
+            folder: None,
+            tags: Vec::new(),
+            forked_from: None,
             unloaded_meta: None,
         }
     }
